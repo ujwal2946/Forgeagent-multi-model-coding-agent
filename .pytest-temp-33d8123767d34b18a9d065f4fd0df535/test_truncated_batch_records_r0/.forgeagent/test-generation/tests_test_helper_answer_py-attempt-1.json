@@ -1,0 +1,26 @@
+{
+  "batch_purpose": "helper.answer",
+  "failure": "partial output rejected\nUse exactly 2 distinct concise test functions; no repetitions.",
+  "requests": [
+    {
+      "model_id": "unused-model",
+      "completion_reason": "batch_started",
+      "elapsed_seconds": 0.0,
+      "output_tokens": null,
+      "test_generation_attempt": 1,
+      "batch_purpose": "helper.answer",
+      "batch_progress": "1/1"
+    },
+    {
+      "model_id": "unused-model",
+      "request_attempt": 1,
+      "elapsed_seconds": 0.5,
+      "completion_reason": "truncated",
+      "output_tokens": 1536,
+      "test_generation_attempt": 1,
+      "batch_purpose": "helper.answer",
+      "batch_progress": "1/1"
+    }
+  ],
+  "parsed_files": []
+}

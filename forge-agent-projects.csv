@@ -1,0 +1,25 @@
+job_id,prompt,status,success,requested_execution_mode,execution_mode,selected_model,selected_model_name,participating_model_count,candidate_count,valid_candidate_count,invalid_candidate_count,debugger_attempts,test_repair_attempts,duration_seconds,failure_category,created_at,updated_at,error
+ddfac97f37ee42919723114223052fd3,"Create a Python function named is_positive that accepts an integer
+and returns True when it is greater than zero, otherwise False.
+Include automated tests.",completed,True,quick,quick,qwen2.5-coder:1.5b,Qwen 2.5 Coder 1.5B,2,2,2,0,0,0,82.72,,2026-10-08T18:53:56.868139+00:00,2026-10-08T18:55:19.585182+00:00,
+b2cc2d52620548508ed79d2149433ceb,"Create a Python command-line expense tracker.
+
+Users must be able to add, list and delete expenses.
+Store expenses in JSON. Validate invalid and negative amounts.
+Organize the application into suitable modules and include automated tests.",completed,True,full,full,deepseek-coder:1.3b,DeepSeek Coder 1.3B,4,4,1,3,0,0,3362.66,,2026-10-08T09:06:54.824943+00:00,2026-10-08T10:02:57.484303+00:00,
+001ac5263639488796d918c29c1bbeba,"Create a Python command-line expense tracker.
+
+Users must be able to add, list and delete expenses.
+Store expenses in JSON. Validate invalid and negative amounts.
+Organize the application into suitable modules and include automated tests.",failed,False,custom,custom,qwen2.5-coder:3b,Qwen 2.5 Coder 3B,1,1,1,0,0,0,590.75,test_generation,2026-10-08T08:57:03.908906+00:00,2026-10-08T09:06:54.660257+00:00,"Testing agent could not generate valid tests after 4 attempts:
+- tests/test_expense_tracker.py: line 12: unterminated string literal (detected at line 12)"
+7852c69777ba4ffaa4300070dd40dd10,"Create a Python function named is_even that accepts an integer
+and returns True when it is even and False when it is odd.
+Include automated tests.",completed,True,auto,instant,qwen2.5-coder:1.5b,Qwen 2.5 Coder 1.5B,1,1,1,0,0,0,44.97,,2026-10-08T08:53:17.066039+00:00,2026-10-08T08:54:02.035319+00:00,
+bd52d9da4eeb4320b91b97984bd2045b,"Create a Python function named is_even that accepts an integer
+and returns True when it is even and False when it is odd.
+Include automated tests.",completed,True,custom,custom,qwen2.5-coder:3b,Qwen 2.5 Coder 3B,1,1,1,0,0,0,95.59,,2026-10-08T08:51:41.316929+00:00,2026-10-08T08:53:16.910057+00:00,
+7edb88299c584f14a17629dd604b3772,Create a simple Python command-line program that reads an integer and determines whether it is even or odd. Use only if/else conditions. just make a single file,completed,True,quick,quick,qwen2.5-coder:1.5b,Qwen 2.5 Coder 1.5B,2,2,2,0,0,0,6847.97,,2026-10-07T02:46:46.406545+00:00,2026-10-07T04:40:54.379316+00:00,
+110c6f03f71f46ceb4c6e145aebe3228,Create a simple Python command-line program that reads an integer and determines whether it is even or odd. Use only if/else conditions. just make a single file,completed,True,quick,quick,qwen2.5-coder:1.5b,Qwen 2.5 Coder 1.5B,0,0,0,0,0,0,10.68,,2026-10-07T04:40:43.678235+00:00,2026-10-07T04:40:54.356102+00:00,
+991172ba4eb84d66a1b38b380ec65375,Create a simple Python command-line program that reads an integer and determines whether it is even or odd. Use only if/else conditions. just make a single file,completed,True,custom,custom,qwen2.5-coder:1.5b,Qwen 2.5 Coder 1.5B,1,0,0,0,0,0,45.08,,2026-10-07T04:06:50.592640+00:00,2026-10-07T04:07:35.677363+00:00,
+9c6d24387051493eb152720ebc91c02f,Create a simple Python command-line program that reads an integer and determines whether it is even or odd. Use only if/else conditions. just make a single file,failed,False,custom,custom,qwen2.5-coder:1.5b,Qwen 2.5 Coder 1.5B,3,3,2,1,0,3,340.8,test_repair,2026-10-06T18:58:12.168228+00:00,2026-10-06T19:03:52.972836+00:00,Generated tests remained invalid after the maximum number of repair attempts.

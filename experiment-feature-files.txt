@@ -1,0 +1,5030 @@
+
+===== FILE: backend\app.py =====
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    status,
+)
+from fastapi.middleware.cors import (
+    CORSMiddleware,
+)
+from fastapi.responses import FileResponse
+
+from backend.analytics_routes import (
+    router as analytics_router,
+)
+from backend.chat_routes import (
+    router as chat_router,
+)
+from backend.documentation_routes import (
+    router as documentation_router,
+)
+from backend.edit_routes import (
+    router as edit_router,
+)
+from backend.file_service import (
+    create_project_archive,
+)
+from backend.project_service import (
+    create_project_job,
+    get_available_models,
+    get_project_job,
+    list_project_jobs,
+)
+from backend.quality_routes import (
+    router as quality_router,
+)
+from backend.readiness_routes import (
+    router as readiness_router,
+)
+from backend.rollback_routes import (
+    router as rollback_router,
+)
+from backend.schemas import (
+    ModelListResponse,
+    ProjectCreateRequest,
+    ProjectCreateResponse,
+    ProjectStatusResponse,
+)
+from backend.version_routes import (
+    router as version_router,
+)
+
+
+app = FastAPI(
+    title="Multi-Model Coding Agent API",
+    description=(
+        "Local multi-model agentic coding platform "
+        "with generation, testing, debugging, editing, "
+        "chat, version history, rollback, quality "
+        "analysis, documentation, research analytics, "
+        "system readiness and project downloads."
+    ),
+    version="2.6.0",
+)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+app.include_router(edit_router)
+app.include_router(version_router)
+app.include_router(quality_router)
+app.include_router(documentation_router)
+app.include_router(analytics_router)
+app.include_router(readiness_router)
+
+app.include_router(
+    chat_router,
+    prefix="/api",
+)
+
+app.include_router(
+    rollback_router,
+    prefix="/api",
+)
+
+
+def _clean_job_id(
+    job_id: str,
+) -> str:
+    clean_job_id = job_id.strip()
+
+    if not clean_job_id:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_400_BAD_REQUEST
+            ),
+            detail=(
+                "Project job ID cannot be empty."
+            ),
+        )
+
+    return clean_job_id
+
+
+def _require_project(
+    job_id: str,
+) -> tuple[
+    str,
+    dict[str, Any],
+]:
+    clean_job_id = _clean_job_id(
+        job_id
+    )
+
+    job = get_project_job(
+        clean_job_id
+    )
+
+    if job is None:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_404_NOT_FOUND
+            ),
+            detail=(
+                "Project job was not found."
+            ),
+        )
+
+    return clean_job_id, job
+
+
+@app.get("/")
+def root() -> dict[str, str]:
+    return {
+        "message": (
+            "Multi-Model Coding Agent API"
+        ),
+        "documentation": "/docs",
+        "health": "/api/health",
+        "system_readiness": (
+            "/api/system/readiness"
+        ),
+        "models": "/api/models",
+        "projects": "/api/projects",
+        "project_edit": (
+            "/api/projects/{job_id}/edit"
+        ),
+        "project_chat": (
+            "/api/projects/{job_id}/messages"
+        ),
+        "project_conversation": (
+            "/api/projects/{job_id}/conversation"
+        ),
+        "project_versions": (
+            "/api/projects/{job_id}/versions"
+        ),
+        "compare_versions": (
+            "/api/projects/{job_id}/"
+            "versions/compare"
+        ),
+        "rollback_version": (
+            "/api/projects/{job_id}/versions/"
+            "{version_number}/rollback"
+        ),
+        "project_quality": (
+            "/api/projects/{job_id}/quality"
+        ),
+        "project_documentation": (
+            "/api/projects/{job_id}/documentation"
+        ),
+        "download_documentation": (
+            "/api/projects/{job_id}/"
+            "documentation/download"
+        ),
+        "research_analytics": (
+            "/api/analytics/summary"
+        ),
+        "model_analytics": (
+            "/api/analytics/models"
+        ),
+        "project_metrics": (
+            "/api/projects/{job_id}/metrics"
+        ),
+    }
+
+
+@app.get("/api/health")
+def health_check() -> dict[str, str]:
+    return {
+        "status": "healthy",
+        "service": (
+            "multi-model-coding-agent"
+        ),
+        "api_version": "2.6.0",
+    }
+
+
+@app.get(
+    "/api/models",
+    response_model=ModelListResponse,
+)
+def list_available_models() -> ModelListResponse:
+    try:
+        model_data = (
+            get_available_models()
+        )
+
+        return ModelListResponse(
+            **model_data
+        )
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=(
+                status
+                .HTTP_503_SERVICE_UNAVAILABLE
+            ),
+            detail=(
+                "Could not read available "
+                f"models: {error}"
+            ),
+        ) from error
+
+
+@app.post(
+    "/api/projects",
+    response_model=ProjectCreateResponse,
+    status_code=(
+        status.HTTP_202_ACCEPTED
+    ),
+)
+def create_project(
+    request: ProjectCreateRequest,
+) -> ProjectCreateResponse:
+    try:
+        request.validate_model_selection()
+
+        job = create_project_job(
+            prompt=request.prompt,
+            max_debug_attempts=(
+                request.max_debug_attempts
+            ),
+            max_test_repair_attempts=(
+                request
+                .max_test_repair_attempts
+            ),
+            execution_mode=(
+                request.execution_mode
+            ),
+            selected_models=(
+                request.selected_models
+            ),
+        )
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_400_BAD_REQUEST
+            ),
+            detail=str(error),
+        ) from error
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=(
+                status
+                .HTTP_500_INTERNAL_SERVER_ERROR
+            ),
+            detail=(
+                "Could not create project "
+                f"job: {error}"
+            ),
+        ) from error
+
+    return ProjectCreateResponse(
+        job_id=str(job["job_id"]),
+        status=job["status"],
+        message=(
+            "Project generation job created."
+        ),
+    )
+
+
+@app.get(
+    "/api/projects",
+    response_model=list[
+        ProjectStatusResponse
+    ],
+)
+def list_projects() -> list[
+    ProjectStatusResponse
+]:
+    try:
+        jobs = list_project_jobs()
+
+        return [
+            ProjectStatusResponse(
+                **job
+            )
+            for job in jobs
+        ]
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=(
+                status
+                .HTTP_500_INTERNAL_SERVER_ERROR
+            ),
+            detail=(
+                "Could not read project "
+                f"history: {error}"
+            ),
+        ) from error
+
+
+@app.get(
+    "/api/projects/{job_id}",
+    response_model=ProjectStatusResponse,
+)
+def get_project(
+    job_id: str,
+) -> ProjectStatusResponse:
+    _, job = _require_project(
+        job_id
+    )
+
+    return ProjectStatusResponse(
+        **job
+    )
+
+
+@app.get(
+    "/api/projects/{job_id}/download"
+)
+def download_project(
+    job_id: str,
+) -> FileResponse:
+    clean_job_id, job = (
+        _require_project(
+            job_id
+        )
+    )
+
+    if (
+        job.get("status") != "completed"
+        or job.get("success") is not True
+    ):
+        raise HTTPException(
+            status_code=(
+                status.HTTP_409_CONFLICT
+            ),
+            detail=(
+                "Project must complete successfully "
+                "before it can be downloaded."
+            ),
+        )
+
+    project_directory = job.get(
+        "project_directory"
+    )
+
+    if not project_directory:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_404_NOT_FOUND
+            ),
+            detail=(
+                "Generated project directory "
+                "is missing."
+            ),
+        )
+
+    resolved_directory = Path(
+        str(project_directory)
+    ).resolve()
+
+    if not resolved_directory.is_dir():
+        raise HTTPException(
+            status_code=(
+                status.HTTP_404_NOT_FOUND
+            ),
+            detail=(
+                "Generated project files could "
+                "not be found."
+            ),
+        )
+
+    try:
+        archive_path = (
+            create_project_archive(
+                job_id=clean_job_id,
+                project_directory=(
+                    resolved_directory
+                ),
+            )
+        )
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_400_BAD_REQUEST
+            ),
+            detail=str(error),
+        ) from error
+
+    except OSError as error:
+        raise HTTPException(
+            status_code=(
+                status
+                .HTTP_500_INTERNAL_SERVER_ERROR
+            ),
+            detail=(
+                "Could not create project "
+                f"archive: {error}"
+            ),
+        ) from error
+
+    return FileResponse(
+        path=archive_path,
+        media_type="application/zip",
+        filename=(
+            "forge-agent-project-"
+            f"{clean_job_id[:8]}.zip"
+        ),
+    )
+
+
+@app.get(
+    "/api/projects/{job_id}/details"
+)
+def get_project_details(
+    job_id: str,
+) -> dict[str, Any]:
+    clean_job_id, job = (
+        _require_project(
+            job_id
+        )
+    )
+
+    return {
+        "job_id": clean_job_id,
+        "job_type": job.get(
+            "job_type",
+            "project_generation",
+        ),
+        "parent_job_id": job.get(
+            "parent_job_id"
+        ),
+        "root_job_id": job.get(
+            "root_job_id",
+            clean_job_id,
+        ),
+        "edit_instruction": job.get(
+            "edit_instruction"
+        ),
+        "restored_version": job.get(
+            "restored_version"
+        ),
+        "status": job.get(
+            "status"
+        ),
+        "success": job.get(
+            "success"
+        ),
+        "project_directory": job.get(
+            "project_directory"
+        ),
+        "download_available": job.get(
+            "download_available",
+            False,
+        ),
+        "documentation_url": (
+            f"/api/projects/{clean_job_id}/"
+            "documentation"
+        ),
+        "documentation_download_url": (
+            f"/api/projects/{clean_job_id}/"
+            "documentation/download"
+        ),
+        "quality_url": (
+            f"/api/projects/{clean_job_id}/quality"
+        ),
+        "metrics_url": (
+            f"/api/projects/{clean_job_id}/metrics"
+        ),
+    }
+
+===== FILE: backend\project_service.py =====
+
+from __future__ import annotations
+
+import threading
+import uuid
+from copy import deepcopy
+from dataclasses import asdict, is_dataclass
+from typing import Any
+
+from backend.file_service import read_generated_files
+from backend.project_repository import (
+    create_project_version,
+    get_project,
+    list_projects,
+    save_project,
+)
+from models.registry import list_models
+from ollama_client import list_installed_models
+from orchestrator import CodingAgentOrchestrator
+
+
+VALID_EXECUTION_MODES = {
+    "auto",
+    "instant",
+    "quick",
+    "balanced",
+    "full",
+    "custom",
+}
+
+MAXIMUM_SELECTED_MODELS = 4
+
+_jobs: dict[str, dict[str, Any]] = {}
+_jobs_lock = threading.Lock()
+
+# One complete project runs at a time. Candidate models inside
+# that project may still generate their solutions concurrently.
+_generation_lock = threading.Lock()
+
+
+def normalize_model_ids(
+    selected_models: list[str] | tuple[str, ...] | None,
+) -> list[str]:
+    normalized_models: list[str] = []
+
+    for model_id in selected_models or []:
+        normalized = str(model_id).strip()
+
+        if (
+            normalized
+            and normalized not in normalized_models
+        ):
+            normalized_models.append(normalized)
+
+    if len(normalized_models) > MAXIMUM_SELECTED_MODELS:
+        raise ValueError(
+            "A maximum of four models can be selected."
+        )
+
+    return normalized_models
+
+
+def get_available_models() -> dict[str, Any]:
+    installed_models = set(
+        list_installed_models()
+    )
+
+    model_data: list[dict[str, Any]] = []
+
+    for model in list_models():
+        installed = (
+            model.model_id in installed_models
+        )
+
+        if (
+            not installed
+            and ":" not in model.model_id
+        ):
+            installed = (
+                f"{model.model_id}:latest"
+                in installed_models
+            )
+
+        model_data.append(
+            {
+                "model_id": model.model_id,
+                "display_name": model.display_name,
+                "provider": model.provider,
+                "tier": model.tier,
+                "primary_role": model.primary_role,
+                "installed": installed,
+                "priority": model.priority,
+            }
+        )
+
+    return {
+        "models": model_data,
+        "maximum_selected_models": (
+            MAXIMUM_SELECTED_MODELS
+        ),
+    }
+
+
+def _persist_job(
+    job: dict[str, Any],
+) -> None:
+    try:
+        save_project(
+            project=job,
+            prompt=str(
+                job.get("prompt", "")
+            ),
+        )
+
+    except Exception as error:
+        print(
+            "[history_warning] "
+            "Could not save project history: "
+            f"{error}",
+            flush=True,
+        )
+
+
+def _restore_persisted_jobs() -> None:
+    try:
+        saved_jobs = list_projects(
+            limit=500,
+        )
+
+    except Exception as error:
+        print(
+            "[history_warning] "
+            "Could not restore project history: "
+            f"{error}",
+            flush=True,
+        )
+        return
+
+    for saved_job in saved_jobs:
+        job_id = str(
+            saved_job.get("job_id", "")
+        )
+
+        if not job_id:
+            continue
+
+        status = str(
+            saved_job.get(
+                "status",
+                "failed",
+            )
+        )
+
+        if status in {
+            "queued",
+            "running",
+        }:
+            saved_job["status"] = "failed"
+            saved_job["success"] = False
+            saved_job["current_stage"] = (
+                "interrupted"
+            )
+            saved_job["current_message"] = (
+                "The backend restarted before "
+                "this job completed."
+            )
+            saved_job["error"] = (
+                "Project generation was "
+                "interrupted by a backend restart."
+            )
+            saved_job[
+                "download_available"
+            ] = False
+            saved_job["download_url"] = None
+
+            _persist_job(saved_job)
+
+        _jobs[job_id] = saved_job
+
+
+def create_project_job(
+    prompt: str,
+    max_debug_attempts: int,
+    max_test_repair_attempts: int = 3,
+    execution_mode: str = "auto",
+    selected_models: (
+        list[str]
+        | tuple[str, ...]
+        | None
+    ) = None,
+) -> dict[str, Any]:
+    normalized_mode = (
+        execution_mode
+        .strip()
+        .lower()
+    )
+
+    if normalized_mode not in VALID_EXECUTION_MODES:
+        raise ValueError(
+            "Execution mode must be auto, "
+            "instant, quick, balanced, "
+            "full or custom."
+        )
+
+    normalized_models = normalize_model_ids(
+        selected_models
+    )
+
+    if (
+        normalized_mode == "custom"
+        and not normalized_models
+    ):
+        raise ValueError(
+            "Custom mode requires at least "
+            "one selected model."
+        )
+
+    clean_prompt = prompt.strip()
+
+    if not clean_prompt:
+        raise ValueError(
+            "Project prompt cannot be empty."
+        )
+
+    job_id = uuid.uuid4().hex
+
+    job: dict[str, Any] = {
+        "job_id": job_id,
+        "prompt": clean_prompt,
+        "status": "queued",
+        "current_stage": "queued",
+        "current_message": (
+            "Project generation is waiting "
+            "to start."
+        ),
+        "success": None,
+        "requested_execution_mode": (
+            normalized_mode
+        ),
+        "requested_models": list(
+            normalized_models
+        ),
+        "execution_mode": None,
+        "selected_model": None,
+        "selected_model_name": None,
+        "routing_reason": None,
+        "selection_reason": None,
+        "participating_models": [],
+        "model_candidates": [],
+        "project_directory": None,
+        "debugger_attempts": 0,
+        "test_repair_attempts": 0,
+        "implementation_steps": [],
+        "files": [],
+        "events": [],
+        "execution_stdout": "",
+        "execution_stderr": "",
+        "download_available": False,
+        "download_url": None,
+        "error": None,
+    }
+
+    with _jobs_lock:
+        _jobs[job_id] = job
+
+    _persist_job(
+        deepcopy(job)
+    )
+
+    worker = threading.Thread(
+        target=_run_project_job,
+        args=(
+            job_id,
+            clean_prompt,
+            max_debug_attempts,
+            max_test_repair_attempts,
+            normalized_mode,
+            normalized_models,
+        ),
+        daemon=True,
+        name=f"project-job-{job_id[:8]}",
+    )
+
+    worker.start()
+
+    return deepcopy(job)
+
+
+def get_project_job(
+    job_id: str,
+) -> dict[str, Any] | None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+
+        if job is not None:
+            return deepcopy(job)
+
+    stored_job = get_project(job_id)
+
+    if stored_job is None:
+        return None
+
+    with _jobs_lock:
+        _jobs[job_id] = stored_job
+
+    return deepcopy(stored_job)
+
+
+def list_project_jobs() -> list[dict[str, Any]]:
+    try:
+        return list_projects(
+            limit=500,
+        )
+
+    except Exception:
+        with _jobs_lock:
+            jobs = [
+                deepcopy(job)
+                for job in _jobs.values()
+            ]
+
+        jobs.reverse()
+        return jobs
+
+
+def _update_job(
+    job_id: str,
+    **updates: Any,
+) -> None:
+    snapshot: dict[str, Any] | None = None
+
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+
+        if job is None:
+            return
+
+        job.update(updates)
+        snapshot = deepcopy(job)
+
+    if snapshot is not None:
+        _persist_job(snapshot)
+
+
+def _append_event(
+    job_id: str,
+    stage: str,
+    message: str,
+) -> None:
+    snapshot: dict[str, Any] | None = None
+
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+
+        if job is None:
+            return
+
+        job["current_stage"] = stage
+        job["current_message"] = message
+
+        job["events"].append(
+            {
+                "stage": stage,
+                "message": message,
+            }
+        )
+
+        if stage == "execution_mode_selected":
+            normalized_message = (
+                message.lower()
+            )
+
+            for mode in (
+                "instant",
+                "quick",
+                "balanced",
+                "full",
+                "custom",
+            ):
+                marker = (
+                    f"execution mode: {mode}"
+                )
+
+                if marker in normalized_message:
+                    job["execution_mode"] = mode
+                    break
+
+        if stage == "model_roster":
+            prefixes = (
+                "Parallel model team:",
+                "Active model team:",
+                "Active model:",
+            )
+
+            for prefix in prefixes:
+                if not message.startswith(prefix):
+                    continue
+
+                model_text = message[
+                    len(prefix):
+                ].strip()
+
+                job["participating_models"] = [
+                    item.strip()
+                    for item in model_text.split(",")
+                    if item.strip()
+                ]
+
+                break
+
+        snapshot = deepcopy(job)
+
+    if snapshot is not None:
+        _persist_job(snapshot)
+
+
+def _normalize_execution_mode(
+    execution_mode: Any,
+) -> str | None:
+    if execution_mode is None:
+        return None
+
+    value = getattr(
+        execution_mode,
+        "value",
+        execution_mode,
+    )
+
+    normalized = str(
+        value
+    ).strip().lower()
+
+    if normalized in {
+        "instant",
+        "quick",
+        "balanced",
+        "full",
+        "custom",
+    }:
+        return normalized
+
+    return None
+
+
+def _safe_result_value(
+    result: Any,
+    name: str,
+    default: Any,
+) -> Any:
+    return getattr(
+        result,
+        name,
+        default,
+    )
+
+
+def _candidate_value(
+    candidate: Any,
+    data: dict[str, Any],
+    key: str,
+    default: Any,
+) -> Any:
+    if key in data:
+        return data[key]
+
+    return getattr(
+        candidate,
+        key,
+        default,
+    )
+
+
+def _language_from_path(
+    file_path: str,
+) -> str:
+    normalized_path = (
+        file_path
+        .replace("\\", "/")
+        .lower()
+    )
+
+    language_by_extension = {
+        ".py": "python",
+        ".js": "javascript",
+        ".jsx": "javascript",
+        ".ts": "typescript",
+        ".tsx": "typescript",
+        ".html": "html",
+        ".css": "css",
+        ".json": "json",
+        ".md": "markdown",
+        ".txt": "plaintext",
+        ".toml": "toml",
+        ".yaml": "yaml",
+        ".yml": "yaml",
+    }
+
+    for extension, language in (
+        language_by_extension.items()
+    ):
+        if normalized_path.endswith(
+            extension
+        ):
+            return language
+
+    return "plaintext"
+
+
+def _candidate_files(
+    candidate: Any,
+) -> list[dict[str, str]]:
+    artifact = getattr(
+        candidate,
+        "artifact",
+        None,
+    )
+
+    raw_files = getattr(
+        artifact,
+        "files",
+        [],
+    ) or []
+
+    files: list[dict[str, str]] = []
+
+    for generated_file in raw_files:
+        path = str(
+            getattr(
+                generated_file,
+                "path",
+                "unknown.txt",
+            )
+        )
+
+        content = str(
+            getattr(
+                generated_file,
+                "content",
+                "",
+            )
+        )
+
+        files.append(
+            {
+                "path": path,
+                "content": content,
+                "language": (
+                    _language_from_path(path)
+                ),
+            }
+        )
+
+    return files
+
+
+def _candidate_to_dict(
+    candidate: Any,
+) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+
+    if is_dataclass(candidate):
+        try:
+            data = asdict(candidate)
+
+        except TypeError:
+            data = {}
+
+    model_id = _candidate_value(
+        candidate,
+        data,
+        "model_id",
+        "unknown",
+    )
+
+    display_name = _candidate_value(
+        candidate,
+        data,
+        "display_name",
+        str(model_id),
+    )
+
+    provider = _candidate_value(
+        candidate,
+        data,
+        "provider",
+        "Local",
+    )
+
+    role = _candidate_value(
+        candidate,
+        data,
+        "role",
+        "Candidate",
+    )
+
+    success = _candidate_value(
+        candidate,
+        data,
+        "success",
+        False,
+    )
+
+    duration = _candidate_value(
+        candidate,
+        data,
+        "duration_seconds",
+        0.0,
+    )
+
+    score = _candidate_value(
+        candidate,
+        data,
+        "validation_score",
+        0,
+    )
+
+    validation_issues = (
+        _candidate_value(
+            candidate,
+            data,
+            "validation_issues",
+            [],
+        )
+    )
+
+    error = _candidate_value(
+        candidate,
+        data,
+        "error",
+        None,
+    )
+
+    return {
+        "model_id": str(model_id),
+        "display_name": str(
+            display_name
+        ),
+        "provider": str(provider),
+        "role": str(role),
+        "success": bool(success),
+        "duration_seconds": round(
+            float(duration or 0),
+            2,
+        ),
+        "validation_score": int(
+            score or 0
+        ),
+        "validation_issues": [
+            str(issue)
+            for issue in (
+                validation_issues or []
+            )
+        ],
+        "files": _candidate_files(
+            candidate
+        ),
+        "error": (
+            str(error)
+            if error is not None
+            else None
+        ),
+    }
+
+
+def _run_project_job(
+    job_id: str,
+    prompt: str,
+    max_debug_attempts: int,
+    max_test_repair_attempts: int,
+    execution_mode: str,
+    selected_models: list[str],
+) -> None:
+    def progress_callback(
+        stage: str,
+        message: str,
+    ) -> None:
+        _append_event(
+            job_id=job_id,
+            stage=stage,
+            message=message,
+        )
+
+    try:
+        _update_job(
+            job_id,
+            status="running",
+            current_stage="starting",
+            current_message=(
+                "Starting the coding-agent "
+                "pipeline."
+            ),
+            error=None,
+        )
+
+        with _generation_lock:
+            orchestrator = (
+                CodingAgentOrchestrator(
+                    max_debug_attempts=(
+                        max_debug_attempts
+                    ),
+                    max_test_repair_attempts=(
+                        max_test_repair_attempts
+                    ),
+                    progress_callback=(
+                        progress_callback
+                    ),
+                    requested_execution_mode=(
+                        execution_mode
+                    ),
+                    selected_model_ids=(
+                        selected_models
+                    ),
+                )
+            )
+
+            result = orchestrator.run(
+                requirement=prompt,
+                execution_mode=(
+                    execution_mode
+                ),
+                selected_model_ids=(
+                    selected_models
+                ),
+            )
+
+        project_directory = (
+            _safe_result_value(
+                result,
+                "project_directory",
+                None,
+            )
+        )
+
+        files: list[
+            dict[str, str]
+        ] = []
+
+        if project_directory:
+            files = read_generated_files(
+                project_directory
+            )
+
+        raw_candidates = (
+            _safe_result_value(
+                result,
+                "model_candidates",
+                [],
+            )
+            or []
+        )
+
+        candidate_data = [
+            _candidate_to_dict(candidate)
+            for candidate in raw_candidates
+        ]
+
+        result_success = bool(
+            _safe_result_value(
+                result,
+                "success",
+                False,
+            )
+        )
+
+        final_status = (
+            "completed"
+            if result_success
+            else "failed"
+        )
+
+        actual_mode = (
+            _normalize_execution_mode(
+                _safe_result_value(
+                    result,
+                    "execution_mode",
+                    None,
+                )
+            )
+        )
+
+        current_job = get_project_job(
+            job_id
+        )
+
+        if (
+            actual_mode is None
+            and current_job is not None
+        ):
+            actual_mode = (
+                current_job.get(
+                    "execution_mode"
+                )
+            )
+
+        download_available = bool(
+            result_success
+            and project_directory
+        )
+
+        download_url = (
+            (
+                f"/api/projects/"
+                f"{job_id}/download"
+            )
+            if download_available
+            else None
+        )
+
+        result_status = str(
+            _safe_result_value(
+                result,
+                "status",
+                final_status,
+            )
+        )
+
+        final_job_updates = {
+            "status": final_status,
+            "current_stage": (
+                result_status
+            ),
+            "current_message": (
+                "Project generated and verified."
+                if result_success
+                else (
+                    "Project generation did "
+                    "not complete."
+                )
+            ),
+            "success": result_success,
+            "requested_execution_mode": (
+                execution_mode
+            ),
+            "requested_models": list(
+                selected_models
+            ),
+            "execution_mode": actual_mode,
+            "selected_model": (
+                _safe_result_value(
+                    result,
+                    "selected_model",
+                    None,
+                )
+            ),
+            "selected_model_name": (
+                _safe_result_value(
+                    result,
+                    "selected_model_name",
+                    None,
+                )
+            ),
+            "routing_reason": (
+                _safe_result_value(
+                    result,
+                    "routing_reason",
+                    None,
+                )
+            ),
+            "selection_reason": (
+                _safe_result_value(
+                    result,
+                    "selection_reason",
+                    None,
+                )
+            ),
+            "participating_models": list(
+                _safe_result_value(
+                    result,
+                    "participating_models",
+                    [],
+                )
+                or []
+            ),
+            "model_candidates": (
+                candidate_data
+            ),
+            "project_directory": (
+                project_directory
+            ),
+            "debugger_attempts": int(
+                _safe_result_value(
+                    result,
+                    "debugger_attempts",
+                    0,
+                )
+                or 0
+            ),
+            "test_repair_attempts": int(
+                _safe_result_value(
+                    result,
+                    "test_repair_attempts",
+                    0,
+                )
+                or 0
+            ),
+            "implementation_steps": [
+                str(step)
+                for step in (
+                    _safe_result_value(
+                        result,
+                        "implementation_steps",
+                        [],
+                    )
+                    or []
+                )
+            ],
+            "files": files,
+            "execution_stdout": str(
+                _safe_result_value(
+                    result,
+                    "execution_stdout",
+                    "",
+                )
+                or ""
+            ),
+            "execution_stderr": str(
+                _safe_result_value(
+                    result,
+                    "execution_stderr",
+                    "",
+                )
+                or ""
+            ),
+            "download_available": (
+                download_available
+            ),
+            "download_url": (
+                download_url
+            ),
+            "error": _safe_result_value(
+                result,
+                "error",
+                None,
+            ),
+        }
+
+        _update_job(
+            job_id,
+            **final_job_updates,
+        )
+
+        if (
+            result_success
+            and files
+        ):
+            try:
+                create_project_version(
+                    job_id=job_id,
+                    files=files,
+                    instruction=(
+                        "Initial project "
+                        "generation"
+                    ),
+                    result={
+                        "status": (
+                            result_status
+                        ),
+                        "selected_model": (
+                            final_job_updates[
+                                "selected_model"
+                            ]
+                        ),
+                        "execution_mode": (
+                            actual_mode
+                        ),
+                        "debugger_attempts": (
+                            final_job_updates[
+                                "debugger_attempts"
+                            ]
+                        ),
+                        "test_repair_attempts": (
+                            final_job_updates[
+                                "test_repair_attempts"
+                            ]
+                        ),
+                    },
+                )
+
+            except Exception as error:
+                _append_event(
+                    job_id=job_id,
+                    stage=(
+                        "version_save_warning"
+                    ),
+                    message=(
+                        "Project completed, but "
+                        "the initial version could "
+                        "not be saved: "
+                        f"{error}"
+                    ),
+                )
+
+    except Exception as error:
+        error_message = str(error)
+
+        _append_event(
+            job_id=job_id,
+            stage="backend_error",
+            message=error_message,
+        )
+
+        _update_job(
+            job_id,
+            status="failed",
+            success=False,
+            current_stage="backend_error",
+            current_message=(
+                "Backend execution failed."
+            ),
+            download_available=False,
+            download_url=None,
+            error=error_message,
+        )
+
+
+_restore_persisted_jobs()
+
+===== FILE: backend\project_repository.py =====
+
+from __future__ import annotations
+
+import json
+from datetime import (
+    datetime,
+    timezone,
+)
+from typing import Any
+
+from backend.database import (
+    database_connection,
+    initialize_database,
+)
+
+
+def utc_now() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .isoformat()
+    )
+
+
+def _serialize(
+    value: Any,
+) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        default=str,
+        separators=(",", ":"),
+    )
+
+
+def _deserialize(
+    value: str,
+) -> Any:
+    return json.loads(value)
+
+
+def save_project(
+    project: dict[str, Any],
+    prompt: str | None = None,
+) -> None:
+    initialize_database()
+
+    job_id = str(
+        project["job_id"]
+    )
+
+    existing = get_project(
+        job_id
+    )
+
+    created_at = (
+        str(
+            existing.get(
+                "created_at"
+            )
+        )
+        if existing
+        else utc_now()
+    )
+
+    updated_at = utc_now()
+
+    stored_prompt = (
+        prompt
+        if prompt is not None
+        else str(
+            project.get(
+                "prompt",
+                existing.get(
+                    "prompt",
+                    "",
+                )
+                if existing
+                else "",
+            )
+        )
+    )
+
+    stored_project = dict(
+        project
+    )
+
+    stored_project["prompt"] = (
+        stored_prompt
+    )
+
+    stored_project["created_at"] = (
+        created_at
+    )
+
+    stored_project["updated_at"] = (
+        updated_at
+    )
+
+    success_value = (
+        stored_project.get(
+            "success"
+        )
+    )
+
+    if success_value is None:
+        database_success = None
+    else:
+        database_success = (
+            1
+            if bool(success_value)
+            else 0
+        )
+
+    with database_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO projects (
+                job_id,
+                prompt,
+                status,
+                requested_execution_mode,
+                execution_mode,
+                selected_model,
+                selected_model_name,
+                success,
+                project_directory,
+                data_json,
+                created_at,
+                updated_at
+            )
+            VALUES (
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?
+            )
+            ON CONFLICT(job_id)
+            DO UPDATE SET
+                prompt = excluded.prompt,
+                status = excluded.status,
+                requested_execution_mode =
+                    excluded.requested_execution_mode,
+                execution_mode =
+                    excluded.execution_mode,
+                selected_model =
+                    excluded.selected_model,
+                selected_model_name =
+                    excluded.selected_model_name,
+                success = excluded.success,
+                project_directory =
+                    excluded.project_directory,
+                data_json =
+                    excluded.data_json,
+                updated_at =
+                    excluded.updated_at
+            """,
+            (
+                job_id,
+                stored_prompt,
+                str(
+                    stored_project.get(
+                        "status",
+                        "queued",
+                    )
+                ),
+                str(
+                    stored_project.get(
+                        "requested_execution_mode",
+                        "auto",
+                    )
+                ),
+                stored_project.get(
+                    "execution_mode"
+                ),
+                stored_project.get(
+                    "selected_model"
+                ),
+                stored_project.get(
+                    "selected_model_name"
+                ),
+                database_success,
+                stored_project.get(
+                    "project_directory"
+                ),
+                _serialize(
+                    stored_project
+                ),
+                created_at,
+                updated_at,
+            ),
+        )
+
+    save_model_candidates(
+        job_id=job_id,
+        candidates=(
+            stored_project.get(
+                "model_candidates",
+                [],
+            )
+            or []
+        ),
+    )
+
+
+def get_project(
+    job_id: str,
+) -> dict[str, Any] | None:
+    initialize_database()
+
+    with database_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT data_json
+            FROM projects
+            WHERE job_id = ?
+            """,
+            (
+                job_id,
+            ),
+        ).fetchone()
+
+    if row is None:
+        return None
+
+    data = _deserialize(
+        str(row["data_json"])
+    )
+
+    if not isinstance(
+        data,
+        dict,
+    ):
+        return None
+
+    return data
+
+
+def list_projects(
+    limit: int = 100,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    initialize_database()
+
+    safe_limit = max(
+        1,
+        min(limit, 500),
+    )
+
+    safe_offset = max(
+        0,
+        offset,
+    )
+
+    with database_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT data_json
+            FROM projects
+            ORDER BY updated_at DESC
+            LIMIT ?
+            OFFSET ?
+            """,
+            (
+                safe_limit,
+                safe_offset,
+            ),
+        ).fetchall()
+
+    projects: list[
+        dict[str, Any]
+    ] = []
+
+    for row in rows:
+        data = _deserialize(
+            str(row["data_json"])
+        )
+
+        if isinstance(
+            data,
+            dict,
+        ):
+            projects.append(data)
+
+    return projects
+
+
+def delete_project(
+    job_id: str,
+) -> bool:
+    initialize_database()
+
+    with database_connection() as connection:
+        cursor = connection.execute(
+            """
+            DELETE FROM projects
+            WHERE job_id = ?
+            """,
+            (
+                job_id,
+            ),
+        )
+
+        return cursor.rowcount > 0
+
+
+def save_model_candidates(
+    job_id: str,
+    candidates: list[
+        dict[str, Any]
+    ],
+) -> None:
+    if not candidates:
+        return
+
+    initialize_database()
+    created_at = utc_now()
+
+    with database_connection() as connection:
+        for candidate in candidates:
+            model_id = str(
+                candidate.get(
+                    "model_id",
+                    "unknown",
+                )
+            )
+
+            connection.execute(
+                """
+                INSERT INTO
+                model_candidates (
+                    job_id,
+                    model_id,
+                    display_name,
+                    provider,
+                    role,
+                    success,
+                    duration_seconds,
+                    validation_score,
+                    candidate_json,
+                    created_at
+                )
+                VALUES (
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?
+                )
+                ON CONFLICT(
+                    job_id,
+                    model_id
+                )
+                DO UPDATE SET
+                    display_name =
+                        excluded.display_name,
+                    provider =
+                        excluded.provider,
+                    role =
+                        excluded.role,
+                    success =
+                        excluded.success,
+                    duration_seconds =
+                        excluded.duration_seconds,
+                    validation_score =
+                        excluded.validation_score,
+                    candidate_json =
+                        excluded.candidate_json
+                """,
+                (
+                    job_id,
+                    model_id,
+                    str(
+                        candidate.get(
+                            "display_name",
+                            model_id,
+                        )
+                    ),
+                    str(
+                        candidate.get(
+                            "provider",
+                            "Local",
+                        )
+                    ),
+                    str(
+                        candidate.get(
+                            "role",
+                            "Candidate",
+                        )
+                    ),
+                    (
+                        1
+                        if candidate.get(
+                            "success",
+                            False,
+                        )
+                        else 0
+                    ),
+                    float(
+                        candidate.get(
+                            "duration_seconds",
+                            0,
+                        )
+                        or 0
+                    ),
+                    int(
+                        candidate.get(
+                            "validation_score",
+                            0,
+                        )
+                        or 0
+                    ),
+                    _serialize(
+                        candidate
+                    ),
+                    created_at,
+                ),
+            )
+
+
+def get_model_candidates(
+    job_id: str,
+) -> list[dict[str, Any]]:
+    initialize_database()
+
+    with database_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT candidate_json
+            FROM model_candidates
+            WHERE job_id = ?
+            ORDER BY validation_score DESC
+            """,
+            (
+                job_id,
+            ),
+        ).fetchall()
+
+    candidates: list[
+        dict[str, Any]
+    ] = []
+
+    for row in rows:
+        data = _deserialize(
+            str(
+                row[
+                    "candidate_json"
+                ]
+            )
+        )
+
+        if isinstance(
+            data,
+            dict,
+        ):
+            candidates.append(data)
+
+    return candidates
+
+
+def create_project_version(
+    job_id: str,
+    files: list[
+        dict[str, Any]
+    ],
+    instruction: str | None = None,
+    result: (
+        dict[str, Any] | None
+    ) = None,
+) -> int:
+    initialize_database()
+
+    with database_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT COALESCE(
+                MAX(version_number),
+                0
+            ) AS latest_version
+            FROM project_versions
+            WHERE job_id = ?
+            """,
+            (
+                job_id,
+            ),
+        ).fetchone()
+
+        latest_version = (
+            int(
+                row["latest_version"]
+            )
+            if row is not None
+            else 0
+        )
+
+        version_number = (
+            latest_version + 1
+        )
+
+        connection.execute(
+            """
+            INSERT INTO project_versions (
+                job_id,
+                version_number,
+                instruction,
+                files_json,
+                result_json,
+                created_at
+            )
+            VALUES (
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?
+            )
+            """,
+            (
+                job_id,
+                version_number,
+                instruction,
+                _serialize(files),
+                (
+                    _serialize(result)
+                    if result is not None
+                    else None
+                ),
+                utc_now(),
+            ),
+        )
+
+    return version_number
+
+
+def list_project_versions(
+    job_id: str,
+) -> list[dict[str, Any]]:
+    initialize_database()
+
+    with database_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT
+                version_number,
+                instruction,
+                files_json,
+                result_json,
+                created_at
+            FROM project_versions
+            WHERE job_id = ?
+            ORDER BY version_number DESC
+            """,
+            (
+                job_id,
+            ),
+        ).fetchall()
+
+    versions: list[
+        dict[str, Any]
+    ] = []
+
+    for row in rows:
+        raw_result = row[
+            "result_json"
+        ]
+
+        versions.append(
+            {
+                "version_number": int(
+                    row[
+                        "version_number"
+                    ]
+                ),
+                "instruction": row[
+                    "instruction"
+                ],
+                "files": _deserialize(
+                    str(
+                        row[
+                            "files_json"
+                        ]
+                    )
+                ),
+                "result": (
+                    _deserialize(
+                        str(raw_result)
+                    )
+                    if raw_result
+                    else None
+                ),
+                "created_at": str(
+                    row[
+                        "created_at"
+                    ]
+                ),
+            }
+        )
+
+    return versions
+
+===== FILE: backend\database.py =====
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+
+BACKEND_DIRECTORY = Path(
+    __file__
+).resolve().parent
+
+DATA_DIRECTORY = (
+    BACKEND_DIRECTORY
+    / "data"
+)
+
+DATABASE_PATH = (
+    DATA_DIRECTORY
+    / "coding_agent.db"
+)
+
+
+def get_connection() -> sqlite3.Connection:
+    DATA_DIRECTORY.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    connection = sqlite3.connect(
+        DATABASE_PATH,
+        timeout=30,
+        check_same_thread=False,
+    )
+
+    connection.row_factory = (
+        sqlite3.Row
+    )
+
+    connection.execute(
+        "PRAGMA foreign_keys = ON"
+    )
+
+    connection.execute(
+        "PRAGMA journal_mode = WAL"
+    )
+
+    connection.execute(
+        "PRAGMA synchronous = NORMAL"
+    )
+
+    return connection
+
+
+@contextmanager
+def database_connection() -> Iterator[
+    sqlite3.Connection
+]:
+    connection = get_connection()
+
+    try:
+        yield connection
+        connection.commit()
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def initialize_database() -> None:
+    with database_connection() as connection:
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS projects (
+                job_id TEXT PRIMARY KEY,
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL,
+                requested_execution_mode TEXT NOT NULL,
+                execution_mode TEXT,
+                selected_model TEXT,
+                selected_model_name TEXT,
+                success INTEGER,
+                project_directory TEXT,
+                data_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS
+            index_projects_updated_at
+            ON projects(updated_at DESC);
+
+            CREATE INDEX IF NOT EXISTS
+            index_projects_status
+            ON projects(status);
+
+            CREATE TABLE IF NOT EXISTS
+            project_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                version_number INTEGER NOT NULL,
+                instruction TEXT,
+                files_json TEXT NOT NULL,
+                result_json TEXT,
+                created_at TEXT NOT NULL,
+
+                FOREIGN KEY(job_id)
+                REFERENCES projects(job_id)
+                ON DELETE CASCADE,
+
+                UNIQUE(
+                    job_id,
+                    version_number
+                )
+            );
+
+            CREATE INDEX IF NOT EXISTS
+            index_project_versions_job
+            ON project_versions(
+                job_id,
+                version_number DESC
+            );
+
+            CREATE TABLE IF NOT EXISTS
+            model_candidates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                role TEXT NOT NULL,
+                success INTEGER NOT NULL,
+                duration_seconds REAL NOT NULL,
+                validation_score INTEGER NOT NULL,
+                candidate_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+
+                FOREIGN KEY(job_id)
+                REFERENCES projects(job_id)
+                ON DELETE CASCADE,
+
+                UNIQUE(
+                    job_id,
+                    model_id
+                )
+            );
+
+            CREATE INDEX IF NOT EXISTS
+            index_model_candidates_job
+            ON model_candidates(job_id);
+            """
+        )
+
+
+initialize_database()
+
+===== FILE: backend\schemas.py =====
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import (
+    BaseModel,
+    Field,
+    field_validator,
+)
+
+
+JobStatus = Literal[
+    "queued",
+    "running",
+    "completed",
+    "failed",
+]
+
+RequestedExecutionMode = Literal[
+    "auto",
+    "instant",
+    "quick",
+    "balanced",
+    "full",
+    "custom",
+]
+
+ExecutionMode = Literal[
+    "instant",
+    "quick",
+    "balanced",
+    "full",
+    "custom",
+]
+
+
+class ProjectCreateRequest(BaseModel):
+    prompt: str = Field(
+        min_length=5,
+        max_length=20_000,
+    )
+
+    execution_mode: RequestedExecutionMode = "auto"
+
+    selected_models: list[str] = Field(
+        default_factory=list,
+        max_length=4,
+    )
+
+    max_debug_attempts: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+    )
+
+    max_test_repair_attempts: int = Field(
+        default=3,
+        ge=0,
+        le=5,
+    )
+
+    @field_validator("prompt")
+    @classmethod
+    def normalize_prompt(
+        cls,
+        value: str,
+    ) -> str:
+        normalized = value.strip()
+
+        if not normalized:
+            raise ValueError(
+                "Prompt cannot be empty."
+            )
+
+        return normalized
+
+    @field_validator("selected_models")
+    @classmethod
+    def normalize_selected_models(
+        cls,
+        value: list[str],
+    ) -> list[str]:
+        unique_models: list[str] = []
+
+        for model_id in value:
+            normalized = model_id.strip()
+
+            if (
+                normalized
+                and normalized
+                not in unique_models
+            ):
+                unique_models.append(
+                    normalized
+                )
+
+        if len(unique_models) > 4:
+            raise ValueError(
+                "A maximum of four models "
+                "can be selected."
+            )
+
+        return unique_models
+
+    def validate_model_selection(
+        self,
+    ) -> None:
+        if (
+            self.execution_mode == "custom"
+            and not self.selected_models
+        ):
+            raise ValueError(
+                "Custom mode requires at "
+                "least one selected model."
+            )
+
+
+class ProjectCreateResponse(BaseModel):
+    job_id: str
+    status: JobStatus
+    message: str
+
+
+class AgentEventResponse(BaseModel):
+    stage: str
+    message: str
+
+
+class GeneratedFileResponse(BaseModel):
+    path: str
+    content: str
+    language: str
+
+
+class ModelCandidateResponse(BaseModel):
+    model_id: str
+    display_name: str
+    provider: str
+    role: str
+    success: bool
+    duration_seconds: float
+    validation_score: int
+
+    validation_issues: list[str] = Field(
+        default_factory=list,
+    )
+
+    files: list[
+        GeneratedFileResponse
+    ] = Field(
+        default_factory=list,
+    )
+
+    error: str | None = None
+
+
+class AvailableModelResponse(BaseModel):
+    model_id: str
+    display_name: str
+    provider: str
+    tier: str
+    primary_role: str
+    installed: bool
+    priority: int
+
+
+class ModelListResponse(BaseModel):
+    models: list[
+        AvailableModelResponse
+    ] = Field(
+        default_factory=list,
+    )
+
+    maximum_selected_models: int = 4
+
+
+class ProjectStatusResponse(BaseModel):
+    job_id: str
+    prompt: str = ""
+
+    status: JobStatus
+
+    current_stage: str
+    current_message: str
+
+    created_at: str | None = None
+    updated_at: str | None = None
+
+    success: bool | None = None
+
+    requested_execution_mode: (
+        RequestedExecutionMode
+    ) = "auto"
+
+    requested_models: list[str] = Field(
+        default_factory=list,
+    )
+
+    execution_mode: (
+        ExecutionMode | None
+    ) = None
+
+    selected_model: str | None = None
+    selected_model_name: str | None = None
+
+    routing_reason: str | None = None
+    selection_reason: str | None = None
+
+    participating_models: list[str] = Field(
+        default_factory=list,
+    )
+
+    model_candidates: list[
+        ModelCandidateResponse
+    ] = Field(
+        default_factory=list,
+    )
+
+    project_directory: str | None = None
+
+    debugger_attempts: int = 0
+    test_repair_attempts: int = 0
+
+    implementation_steps: list[str] = Field(
+        default_factory=list,
+    )
+
+    files: list[
+        GeneratedFileResponse
+    ] = Field(
+        default_factory=list,
+    )
+
+    events: list[
+        AgentEventResponse
+    ] = Field(
+        default_factory=list,
+    )
+
+    execution_stdout: str = ""
+    execution_stderr: str = ""
+
+    download_available: bool = False
+    download_url: str | None = None
+
+    error: str | None = None
+
+===== FILE: orchestrator.py =====
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import (
+    dataclass,
+    field,
+)
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from agents.coder import (
+    save_artifact,
+)
+from agents.debugger import (
+    DebuggerAgent,
+)
+from agents.ensemble import (
+    CandidateResult,
+    create_ensemble_code,
+)
+from agents.planner import (
+    create_plan,
+)
+from agents.requirement_analyzer import (
+    analyze_requirement,
+)
+from agents.test_repairer import (
+    TestRepairAgent,
+)
+from agents.tester import (
+    generate_tests,
+    read_project_files,
+    save_tests,
+)
+from execution.executor import (
+    DockerExecutor,
+    ExecutionResult,
+)
+from models.registry import (
+    ExecutionMode,
+    get_debugger_model,
+    get_fast_testing_model,
+    get_testing_model,
+)
+from models.router import (
+    RequestedExecutionMode,
+    route_model,
+)
+from ollama_client import (
+    validate_installed_models,
+)
+from validation.static_validator import (
+    validate_project,
+)
+
+
+ProgressCallback = Callable[
+    [str, str],
+    None,
+]
+
+VALID_REQUESTED_MODES = {
+    "auto",
+    "instant",
+    "quick",
+    "balanced",
+    "full",
+    "custom",
+}
+
+MAXIMUM_SELECTED_MODELS = 4
+
+
+@dataclass
+class PipelineEvent:
+    stage: str
+    message: str
+
+
+@dataclass
+class ModelCandidateSummary:
+    model_id: str
+    display_name: str
+    provider: str
+    role: str
+    success: bool
+    duration_seconds: float
+    validation_score: int
+
+    validation_issues: list[str] = field(
+        default_factory=list
+    )
+
+    error: str | None = None
+
+
+@dataclass
+class PipelineResult:
+    success: bool
+    status: str
+
+    execution_mode: str | None = None
+    project_directory: str | None = None
+
+    selected_model: str | None = None
+    selected_model_name: str | None = None
+
+    routing_reason: str | None = None
+    selection_reason: str | None = None
+
+    participating_models: list[str] = field(
+        default_factory=list
+    )
+
+    model_candidates: list[
+        ModelCandidateSummary
+    ] = field(
+        default_factory=list
+    )
+
+    implementation_steps: list[str] = field(
+        default_factory=list
+    )
+
+    generated_files: list[str] = field(
+        default_factory=list
+    )
+
+    test_files: list[str] = field(
+        default_factory=list
+    )
+
+    test_cases: list[str] = field(
+        default_factory=list
+    )
+
+    debugger_attempts: int = 0
+    test_repair_attempts: int = 0
+
+    execution_stdout: str = ""
+    execution_stderr: str = ""
+
+    error: str | None = None
+
+    events: list[PipelineEvent] = field(
+        default_factory=list
+    )
+
+
+def normalize_selected_model_ids(
+    model_ids: (
+        list[str]
+        | tuple[str, ...]
+        | None
+    ),
+) -> list[str]:
+    normalized: list[str] = []
+
+    for model_id in model_ids or []:
+        clean_model_id = str(
+            model_id
+        ).strip()
+
+        if (
+            clean_model_id
+            and clean_model_id
+            not in normalized
+        ):
+            normalized.append(
+                clean_model_id
+            )
+
+    if (
+        len(normalized)
+        > MAXIMUM_SELECTED_MODELS
+    ):
+        raise ValueError(
+            "A maximum of four models "
+            "can participate in one job."
+        )
+
+    return normalized
+
+
+class CodingAgentOrchestrator:
+    def __init__(
+        self,
+        max_debug_attempts: int = 2,
+        max_test_repair_attempts: int = 3,
+        progress_callback: (
+            ProgressCallback | None
+        ) = None,
+        requested_execution_mode: (
+            RequestedExecutionMode
+        ) = "auto",
+        selected_model_ids: (
+            list[str]
+            | tuple[str, ...]
+            | None
+        ) = None,
+    ) -> None:
+        if max_debug_attempts < 0:
+            raise ValueError(
+                "max_debug_attempts cannot "
+                "be negative."
+            )
+
+        if max_test_repair_attempts < 0:
+            raise ValueError(
+                "max_test_repair_attempts "
+                "cannot be negative."
+            )
+
+        if (
+            requested_execution_mode
+            not in VALID_REQUESTED_MODES
+        ):
+            raise ValueError(
+                "Unknown execution mode: "
+                f"{requested_execution_mode}"
+            )
+
+        normalized_models = (
+            normalize_selected_model_ids(
+                selected_model_ids
+            )
+        )
+
+        if (
+            requested_execution_mode
+            == "custom"
+            and not normalized_models
+        ):
+            raise ValueError(
+                "Custom mode requires at "
+                "least one selected model."
+            )
+
+        self.max_debug_attempts = (
+            max_debug_attempts
+        )
+
+        self.max_test_repair_attempts = (
+            max_test_repair_attempts
+        )
+
+        self.progress_callback = (
+            progress_callback
+        )
+
+        self.requested_execution_mode = (
+            requested_execution_mode
+        )
+
+        self.selected_model_ids = (
+            normalized_models
+        )
+
+        self.events: list[
+            PipelineEvent
+        ] = []
+
+    def run(
+        self,
+        requirement: str,
+        execution_mode: (
+            RequestedExecutionMode | None
+        ) = None,
+        selected_model_ids: (
+            list[str]
+            | tuple[str, ...]
+            | None
+        ) = None,
+    ) -> PipelineResult:
+        self.events = []
+
+        requested_mode = (
+            execution_mode
+            or self.requested_execution_mode
+        )
+
+        requested_models = (
+            normalize_selected_model_ids(
+                selected_model_ids
+                if selected_model_ids
+                is not None
+                else self.selected_model_ids
+            )
+        )
+
+        selected_execution_mode: (
+            ExecutionMode | None
+        ) = None
+
+        project_directory: (
+            Path | None
+        ) = None
+
+        selected_model: (
+            str | None
+        ) = None
+
+        selected_model_name: (
+            str | None
+        ) = None
+
+        routing_reason: (
+            str | None
+        ) = None
+
+        selection_reason: (
+            str | None
+        ) = None
+
+        participating_models: list[str] = []
+        model_candidates: list[
+            ModelCandidateSummary
+        ] = []
+
+        implementation_steps: list[str] = []
+        generated_files: list[str] = []
+        test_files: list[str] = []
+        test_cases: list[str] = []
+
+        debugger_attempts = 0
+        test_repair_attempts = 0
+
+        execution_stdout = ""
+        execution_stderr = ""
+
+        def finish(
+            success: bool,
+            status: str,
+            error: str | None = None,
+        ) -> PipelineResult:
+            return PipelineResult(
+                success=success,
+                status=status,
+                execution_mode=(
+                    selected_execution_mode
+                ),
+                project_directory=(
+                    str(project_directory)
+                    if project_directory
+                    else None
+                ),
+                selected_model=selected_model,
+                selected_model_name=(
+                    selected_model_name
+                ),
+                routing_reason=routing_reason,
+                selection_reason=(
+                    selection_reason
+                ),
+                participating_models=list(
+                    participating_models
+                ),
+                model_candidates=list(
+                    model_candidates
+                ),
+                implementation_steps=list(
+                    implementation_steps
+                ),
+                generated_files=list(
+                    generated_files
+                ),
+                test_files=list(
+                    test_files
+                ),
+                test_cases=list(
+                    test_cases
+                ),
+                debugger_attempts=(
+                    debugger_attempts
+                ),
+                test_repair_attempts=(
+                    test_repair_attempts
+                ),
+                execution_stdout=(
+                    execution_stdout
+                ),
+                execution_stderr=(
+                    execution_stderr
+                ),
+                error=error,
+                events=list(self.events),
+            )
+
+        if (
+            not requirement
+            or not requirement.strip()
+        ):
+            return finish(
+                success=False,
+                status="invalid_requirement",
+                error=(
+                    "The project requirement "
+                    "cannot be empty."
+                ),
+            )
+
+        if (
+            requested_mode
+            not in VALID_REQUESTED_MODES
+        ):
+            return finish(
+                success=False,
+                status=(
+                    "invalid_execution_mode"
+                ),
+                error=(
+                    "Execution mode must be "
+                    "auto, instant, quick, "
+                    "balanced, full or custom."
+                ),
+            )
+
+        if (
+            requested_mode == "custom"
+            and not requested_models
+        ):
+            return finish(
+                success=False,
+                status=(
+                    "invalid_model_selection"
+                ),
+                error=(
+                    "Custom mode requires at "
+                    "least one selected model."
+                ),
+            )
+
+        requirement = requirement.strip()
+
+        try:
+            self._emit(
+                "requirement_analysis",
+                (
+                    "Analyzing the user "
+                    "requirement..."
+                ),
+            )
+
+            profile = analyze_requirement(
+                requirement
+            )
+
+            self._emit(
+                "model_routing",
+                (
+                    "Calculating complexity and "
+                    "selecting execution mode..."
+                ),
+            )
+
+            decision = route_model(
+                profile=profile,
+                requested_mode=requested_mode,
+                selected_model_ids=(
+                    requested_models
+                ),
+            )
+
+            selected_execution_mode = (
+                decision.execution_mode
+            )
+
+            routing_reason = (
+                decision.reason
+            )
+
+            participating_models = [
+                model.model_id
+                for model in (
+                    decision
+                    .participating_models
+                )
+            ]
+
+            self._emit(
+                "model_validation",
+                (
+                    "Checking that selected "
+                    "models are installed..."
+                ),
+            )
+
+            validate_installed_models(
+                participating_models
+            )
+
+            self._emit(
+                "model_validation_passed",
+                (
+                    "All selected models are "
+                    "available in Ollama."
+                ),
+            )
+
+            selection_source = (
+                "Automatic routing"
+                if (
+                    decision
+                    .automatically_selected
+                )
+                else "User selection"
+            )
+
+            self._emit(
+                "execution_mode_selected",
+                (
+                    f"Execution mode: "
+                    f"{selected_execution_mode}. "
+                    f"{selection_source}. "
+                    f"Routing score: "
+                    f"{decision.score}."
+                ),
+            )
+
+            roster_label = (
+                "Active model"
+                if len(
+                    participating_models
+                ) == 1
+                else "Active model team"
+            )
+
+            self._emit(
+                "model_roster",
+                (
+                    f"{roster_label}: "
+                    + ", ".join(
+                        participating_models
+                    )
+                ),
+            )
+
+            self._emit(
+                "lead_model_selected",
+                (
+                    "Lead planner: "
+                    f"{decision.selected_model.model_id}. "
+                    f"{routing_reason}"
+                ),
+            )
+
+            self._emit(
+                "planning",
+                (
+                    "Creating the "
+                    "implementation plan..."
+                ),
+            )
+
+            plan = create_plan(
+                requirement=requirement,
+                profile=profile,
+                model_id=(
+                    decision
+                    .selected_model
+                    .model_id
+                ),
+            )
+
+            implementation_steps = list(
+                plan.implementation_steps
+            )
+
+            if (
+                selected_execution_mode
+                == "instant"
+            ):
+                generation_message = (
+                    "Starting one fast coding "
+                    "model without an additional "
+                    "reviewer call..."
+                )
+            elif (
+                len(
+                    decision
+                    .participating_models
+                )
+                == 1
+            ):
+                generation_message = (
+                    "Starting the selected "
+                    "coding model..."
+                )
+            else:
+                generation_message = (
+                    f"Starting "
+                    f"{len(decision.participating_models)} "
+                    f"{selected_execution_mode}-mode "
+                    "candidate models "
+                    "simultaneously..."
+                )
+
+            self._emit(
+                "parallel_generation",
+                generation_message,
+            )
+
+            use_ai_reviewer = (
+                selected_execution_mode
+                not in {
+                    "instant",
+                    "quick",
+                }
+                and len(
+                    decision
+                    .participating_models
+                ) > 1
+            )
+
+            ensemble_result = (
+                create_ensemble_code(
+                    requirement=requirement,
+                    profile=profile,
+                    plan=plan,
+                    models=(
+                        decision
+                        .participating_models
+                    ),
+                    use_ai_reviewer=(
+                        use_ai_reviewer
+                    ),
+                )
+            )
+
+            model_candidates = [
+                self._candidate_summary(
+                    candidate
+                )
+                for candidate in (
+                    ensemble_result.candidates
+                )
+            ]
+
+            for candidate in (
+                ensemble_result.candidates
+            ):
+                if candidate.success:
+                    self._emit(
+                        "candidate_completed",
+                        (
+                            f"{candidate.display_name} "
+                            f"completed in "
+                            f"{candidate.duration_seconds}s "
+                            f"with score "
+                            f"{candidate.validation_score}."
+                        ),
+                    )
+                else:
+                    self._emit(
+                        "candidate_failed",
+                        (
+                            f"{candidate.display_name} "
+                            f"failed: "
+                            f"{candidate.error}"
+                        ),
+                    )
+
+            selected_model = (
+                ensemble_result
+                .selected_model_id
+            )
+
+            selected_model_name = (
+                ensemble_result
+                .selected_display_name
+            )
+
+            selection_reason = (
+                ensemble_result
+                .selection_reason
+            )
+
+            self._emit(
+                "candidate_selected",
+                (
+                    f"Selected "
+                    f"{selected_model_name} "
+                    f"({selected_model}). "
+                    f"{selection_reason}"
+                ),
+            )
+
+            run_id = (
+                datetime.now().strftime(
+                    "%Y%m%d-%H%M%S"
+                )
+                + "-"
+                + uuid.uuid4().hex[:8]
+            )
+
+            output_directory = Path(
+                "generated",
+                "runs",
+                run_id,
+            )
+
+            project_directory = Path(
+                save_artifact(
+                    artifact=(
+                        ensemble_result
+                        .selected_artifact
+                    ),
+                    output_directory=str(
+                        output_directory
+                    ),
+                )
+            ).resolve()
+
+            generated_files = [
+                generated_file.path
+                for generated_file in (
+                    ensemble_result
+                    .selected_artifact
+                    .files
+                )
+            ]
+
+            self._emit(
+                "code_saved",
+                (
+                    "Saved the selected "
+                    "candidate with "
+                    f"{len(generated_files)} "
+                    "application file(s)."
+                ),
+            )
+
+            if (
+                selected_execution_mode
+                == "instant"
+            ):
+                testing_model = (
+                    get_fast_testing_model()
+                )
+            else:
+                testing_model = (
+                    get_testing_model()
+                )
+
+            testing_model_id = (
+                testing_model.model_id
+            )
+
+            validate_installed_models(
+                [testing_model_id]
+            )
+
+            self._emit(
+                "test_generation",
+                (
+                    "Generating and reviewing "
+                    "tests with "
+                    f"{testing_model_id}..."
+                ),
+            )
+
+            project_files = (
+                read_project_files(
+                    project_directory
+                )
+            )
+
+            test_artifact = generate_tests(
+                requirement=requirement,
+                project_files=project_files,
+                model_id=testing_model_id,
+            )
+
+            save_tests(
+                artifact=test_artifact,
+                project_directory=(
+                    project_directory
+                ),
+            )
+
+            test_files = [
+                test_file.path
+                for test_file in (
+                    test_artifact.files
+                )
+            ]
+
+            test_cases = list(
+                test_artifact.test_cases
+            )
+
+            self._emit(
+                "tests_saved",
+                (
+                    "Generated and reviewed "
+                    f"{len(test_files)} "
+                    "test file(s)."
+                ),
+            )
+
+            executor = DockerExecutor()
+
+            debugger_model = (
+                get_debugger_model()
+            )
+
+            debugger = DebuggerAgent(
+                model_id=(
+                    debugger_model.model_id
+                )
+            )
+
+            test_repairer = (
+                TestRepairAgent(
+                    model_id=(
+                        testing_model_id
+                    )
+                )
+            )
+
+            while True:
+                self._emit(
+                    "static_validation",
+                    (
+                        "Checking generated "
+                        "Python syntax..."
+                    ),
+                )
+
+                validation = (
+                    validate_project(
+                        project_directory
+                    )
+                )
+
+                if validation.issues:
+                    issue_text = (
+                        self
+                        ._format_validation_issues(
+                            validation.issues
+                        )
+                    )
+
+                    self._emit(
+                        "static_validation_failed",
+                        issue_text,
+                    )
+
+                    return finish(
+                        success=False,
+                        status=(
+                            "static_validation_failed"
+                        ),
+                        error=issue_text,
+                    )
+
+                self._emit(
+                    "static_validation_passed",
+                    "Static validation passed.",
+                )
+
+                self._emit(
+                    "docker_execution",
+                    (
+                        "Running tests securely "
+                        "inside Docker..."
+                    ),
+                )
+
+                execution = (
+                    executor.execute(
+                        project_directory
+                    )
+                )
+
+                execution_stdout = (
+                    execution.stdout
+                )
+
+                execution_stderr = (
+                    execution.stderr
+                )
+
+                if execution.tests_passed:
+                    self._emit(
+                        "completed",
+                        (
+                            "All tests passed. "
+                            "Project verified."
+                        ),
+                    )
+
+                    return finish(
+                        success=True,
+                        status="completed",
+                    )
+
+                if (
+                    execution
+                    .infrastructure_failed
+                ):
+                    return (
+                        self
+                        ._finish_execution_error(
+                            execution=execution,
+                            finish=finish,
+                        )
+                    )
+
+                failure_output = (
+                    self
+                    ._format_execution_failure(
+                        execution
+                    )
+                )
+
+                likely_test_defect = (
+                    self
+                    ._is_likely_test_defect(
+                        execution
+                    )
+                )
+
+                should_repair_tests = (
+                    test_repair_attempts == 0
+                    or likely_test_defect
+                )
+
+                if (
+                    should_repair_tests
+                    and test_repair_attempts
+                    < self
+                    .max_test_repair_attempts
+                ):
+                    test_repair_attempts += 1
+
+                    self._emit(
+                        "test_failure_classified",
+                        (
+                            "Failure may be inside "
+                            "generated tests. "
+                            "Application source "
+                            "remains protected."
+                        ),
+                    )
+
+                    self._emit(
+                        "test_repairing",
+                        (
+                            "Starting test repair "
+                            f"attempt "
+                            f"{test_repair_attempts}/"
+                            f"{self.max_test_repair_attempts} "
+                            f"using "
+                            f"{testing_model_id}..."
+                        ),
+                    )
+
+                    try:
+                        repair_result = (
+                            test_repairer
+                            .repair(
+                                requirement=(
+                                    requirement
+                                ),
+                                project_directory=(
+                                    project_directory
+                                ),
+                                test_output=(
+                                    failure_output
+                                ),
+                            )
+                        )
+
+                        repaired_paths = (
+                            test_repairer
+                            .apply_repairs(
+                                project_directory=(
+                                    project_directory
+                                ),
+                                repair_result=(
+                                    repair_result
+                                ),
+                            )
+                        )
+
+                        repaired_names = (
+                            ", ".join(
+                                path.relative_to(
+                                    project_directory
+                                ).as_posix()
+                                for path in (
+                                    repaired_paths
+                                )
+                            )
+                        )
+
+                        self._emit(
+                            "tests_repaired",
+                            (
+                                "Test Repair Agent "
+                                "corrected: "
+                                f"{repaired_names}. "
+                                f"{repair_result.explanation}"
+                            ),
+                        )
+
+                        continue
+
+                    except Exception as error:
+                        self._emit(
+                            "test_repair_failed",
+                            str(error),
+                        )
+
+                        if (
+                            likely_test_defect
+                            and test_repair_attempts
+                            < self
+                            .max_test_repair_attempts
+                        ):
+                            continue
+
+                if (
+                    likely_test_defect
+                    and test_repair_attempts
+                    >= self
+                    .max_test_repair_attempts
+                ):
+                    self._emit(
+                        "test_repair_limit_reached",
+                        (
+                            "The remaining failure "
+                            "is still inside tests. "
+                            "Application source will "
+                            "not be modified."
+                        ),
+                    )
+
+                    return finish(
+                        success=False,
+                        status=(
+                            "test_repair_failed"
+                        ),
+                        error=(
+                            "Generated tests "
+                            "remained invalid after "
+                            "the maximum number of "
+                            "repair attempts."
+                        ),
+                    )
+
+                self._emit(
+                    "source_failure_classified",
+                    (
+                        "Tests appear structurally "
+                        "valid. Starting application "
+                        "source diagnosis."
+                    ),
+                )
+
+                if (
+                    debugger_attempts
+                    >= self.max_debug_attempts
+                ):
+                    self._emit(
+                        "debug_limit_reached",
+                        (
+                            "Maximum source debugging "
+                            "attempts reached."
+                        ),
+                    )
+
+                    return finish(
+                        success=False,
+                        status="tests_failed",
+                        error=(
+                            "Tests still failed after "
+                            "test repair and source "
+                            "debugging."
+                        ),
+                    )
+
+                debugger_attempts += 1
+
+                self._emit(
+                    "debugging",
+                    (
+                        "Starting source debugging "
+                        f"attempt "
+                        f"{debugger_attempts}/"
+                        f"{self.max_debug_attempts} "
+                        f"using "
+                        f"{debugger_model.model_id}..."
+                    ),
+                )
+
+                debug_result = (
+                    debugger.debug(
+                        requirement=requirement,
+                        project_directory=(
+                            project_directory
+                        ),
+                        test_output=(
+                            failure_output
+                        ),
+                    )
+                )
+
+                debugger.apply_fixes(
+                    project_directory=(
+                        project_directory
+                    ),
+                    debug_result=(
+                        debug_result
+                    ),
+                )
+
+                corrected_names = (
+                    ", ".join(
+                        debugged_file.path
+                        for debugged_file in (
+                            debug_result.files
+                        )
+                    )
+                )
+
+                self._emit(
+                    "correction_applied",
+                    (
+                        "Source Debugger "
+                        "corrected: "
+                        f"{corrected_names}"
+                    ),
+                )
+
+        except Exception as error:
+            self._emit(
+                "pipeline_error",
+                str(error),
+            )
+
+            return finish(
+                success=False,
+                status="pipeline_error",
+                error=str(error),
+            )
+
+    @staticmethod
+    def _is_likely_test_defect(
+        execution: ExecutionResult,
+    ) -> bool:
+        output = (
+            f"{execution.stdout}\n"
+            f"{execution.stderr}"
+        ).lower()
+
+        test_locations = (
+            "tests/",
+            "tests\\",
+            "test_",
+        )
+
+        defect_markers = (
+            "nameerror:",
+            "fixture not found",
+            "fixture ",
+            "captured is not defined",
+            "name 'captured' is not defined",
+            "subrequest",
+            "request.param",
+            "has no attribute 'param'",
+            'has no attribute "param"',
+            "unexpected character after line continuation",
+            "unterminated string literal",
+            "syntaxerror",
+            "did not raise",
+            "pytest.raises(systemexit)",
+            "error collecting tests/",
+            "importerror while importing test module",
+        )
+
+        return (
+            any(
+                marker in output
+                for marker in test_locations
+            )
+            and any(
+                marker in output
+                for marker in defect_markers
+            )
+        )
+
+    def _finish_execution_error(
+        self,
+        execution: ExecutionResult,
+        finish,
+    ) -> PipelineResult:
+        error_message = (
+            execution.stderr
+            or execution.stdout
+            or "Docker execution failed."
+        )
+
+        messages = {
+            "docker_unavailable": (
+                "Docker Desktop is unavailable."
+            ),
+            "image_missing": (
+                "Docker executor image is missing."
+            ),
+            "timeout": (
+                "Docker execution timed out."
+            ),
+            "execution_error": (
+                "Docker could not execute "
+                "the project."
+            ),
+        }
+
+        stage = execution.error_type
+
+        self._emit(
+            stage,
+            messages.get(
+                stage,
+                "Docker execution failed.",
+            ),
+        )
+
+        return finish(
+            success=False,
+            status=stage,
+            error=error_message,
+        )
+
+    def _emit(
+        self,
+        stage: str,
+        message: str,
+    ) -> None:
+        event = PipelineEvent(
+            stage=stage,
+            message=message,
+        )
+
+        self.events.append(event)
+
+        print(
+            f"[{stage}] {message}",
+            flush=True,
+        )
+
+        if (
+            self.progress_callback
+            is not None
+        ):
+            self.progress_callback(
+                stage,
+                message,
+            )
+
+    @staticmethod
+    def _candidate_summary(
+        candidate: CandidateResult,
+    ) -> ModelCandidateSummary:
+        return ModelCandidateSummary(
+            model_id=candidate.model_id,
+            display_name=(
+                candidate.display_name
+            ),
+            provider=candidate.provider,
+            role=candidate.role,
+            success=candidate.success,
+            duration_seconds=(
+                candidate.duration_seconds
+            ),
+            validation_score=(
+                candidate.validation_score
+            ),
+            validation_issues=list(
+                candidate.validation_issues
+            ),
+            error=candidate.error,
+        )
+
+    @staticmethod
+    def _format_validation_issues(
+        issues,
+    ) -> str:
+        lines: list[str] = []
+
+        for issue in issues:
+            file_name = getattr(
+                issue,
+                "file",
+                getattr(
+                    issue,
+                    "file_path",
+                    "unknown",
+                ),
+            )
+
+            line = getattr(
+                issue,
+                "line",
+                0,
+            )
+
+            column = getattr(
+                issue,
+                "column",
+                0,
+            )
+
+            message = getattr(
+                issue,
+                "message",
+                (
+                    "Unknown validation "
+                    "issue"
+                ),
+            )
+
+            lines.append(
+                f"{file_name}:"
+                f"{line}:"
+                f"{column}: "
+                f"{message}"
+            )
+
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_execution_failure(
+        execution: ExecutionResult,
+    ) -> str:
+        return "\n".join(
+            [
+                (
+                    "Error type: "
+                    f"{execution.error_type}"
+                ),
+                (
+                    "Exit code: "
+                    f"{execution.exit_code}"
+                ),
+                (
+                    "Timed out: "
+                    f"{execution.timed_out}"
+                ),
+                "",
+                "STDOUT:",
+                execution.stdout
+                or "(empty)",
+                "",
+                "STDERR:",
+                execution.stderr
+                or "(empty)",
+            ]
+        )
+
+
+def run_coding_agent(
+    requirement: str,
+    max_debug_attempts: int = 2,
+    max_test_repair_attempts: int = 3,
+    progress_callback: (
+        ProgressCallback | None
+    ) = None,
+    execution_mode: (
+        RequestedExecutionMode
+    ) = "auto",
+    selected_model_ids: (
+        list[str]
+        | tuple[str, ...]
+        | None
+    ) = None,
+) -> PipelineResult:
+    orchestrator = (
+        CodingAgentOrchestrator(
+            max_debug_attempts=(
+                max_debug_attempts
+            ),
+            max_test_repair_attempts=(
+                max_test_repair_attempts
+            ),
+            progress_callback=(
+                progress_callback
+            ),
+            requested_execution_mode=(
+                execution_mode
+            ),
+            selected_model_ids=(
+                selected_model_ids
+            ),
+        )
+    )
+
+    return orchestrator.run(
+        requirement=requirement,
+        selected_model_ids=(
+            selected_model_ids
+        ),
+    )
+
+===== FILE: agents\ensemble.py =====
+
+from __future__ import annotations
+
+import ast
+import json
+import time
+from concurrent.futures import (
+    ThreadPoolExecutor,
+    as_completed,
+)
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Sequence
+
+from agents.coder import (
+    CodeArtifact,
+    create_code,
+    determine_simplicity_policy,
+)
+from agents.planner import ImplementationPlan
+from agents.requirement_analyzer import (
+    TaskProfile,
+    extract_json,
+)
+from models.registry import (
+    ModelConfig,
+    get_reviewer_model,
+)
+from ollama_client import generate_response
+
+
+MAX_PARALLEL_MODELS = 4
+MAX_REVIEW_CONTENT_PER_CANDIDATE = 16_000
+
+
+@dataclass(frozen=True)
+class CandidateResult:
+    model_id: str
+    display_name: str
+    provider: str
+    role: str
+    success: bool
+    duration_seconds: float
+    artifact: CodeArtifact | None
+    validation_score: int
+    validation_issues: tuple[str, ...]
+    error: str | None
+
+
+@dataclass(frozen=True)
+class EnsembleResult:
+    selected_artifact: CodeArtifact
+    selected_model_id: str
+    selected_display_name: str
+    selection_reason: str
+    candidates: tuple[CandidateResult, ...]
+
+
+def is_candidate_test_path(
+    file_path: str,
+) -> bool:
+    path = PurePosixPath(
+        file_path.replace("\\", "/")
+    )
+
+    lower_parts = [
+        part.lower()
+        for part in path.parts
+    ]
+
+    filename = path.name.lower()
+
+    return (
+        "tests" in lower_parts
+        or filename in {"test.py", "tests.py"}
+        or filename.startswith("test_")
+        or filename.endswith("_test.py")
+    )
+
+
+def remove_candidate_tests(
+    artifact: CodeArtifact,
+) -> CodeArtifact:
+    source_files = [
+        generated_file
+        for generated_file in artifact.files
+        if not is_candidate_test_path(
+            generated_file.path
+        )
+    ]
+
+    if not source_files:
+        raise ValueError(
+            "Candidate returned only tests and no application files."
+        )
+
+    removed_count = (
+        len(artifact.files)
+        - len(source_files)
+    )
+
+    notes = list(artifact.notes)
+
+    if removed_count:
+        notes.append(
+            f"Removed {removed_count} candidate-generated test "
+            "file(s). Tests belong to the Tester Agent."
+        )
+
+    return CodeArtifact(
+        files=source_files,
+        notes=notes,
+    )
+
+
+def _python_complexity(
+    content: str,
+) -> tuple[int, int, int, int]:
+    """
+    Return class, function, import and statement counts.
+    """
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return 0, 0, 0, 0
+
+    classes = sum(
+        isinstance(node, ast.ClassDef)
+        for node in ast.walk(tree)
+    )
+
+    functions = sum(
+        isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+            ),
+        )
+        for node in ast.walk(tree)
+    )
+
+    imports = sum(
+        isinstance(
+            node,
+            (
+                ast.Import,
+                ast.ImportFrom,
+            ),
+        )
+        for node in ast.walk(tree)
+    )
+
+    statements = sum(
+        isinstance(node, ast.stmt)
+        for node in ast.walk(tree)
+    )
+
+    return (
+        classes,
+        functions,
+        imports,
+        statements,
+    )
+
+
+def validate_candidate(
+    artifact: CodeArtifact,
+    requirement: str,
+    profile: TaskProfile,
+) -> tuple[int, list[str]]:
+    """
+    Validate correctness and penalize unnecessary complexity.
+    """
+    score = 100
+    issues: list[str] = []
+
+    if not artifact.files:
+        return 0, [
+            "Candidate returned no application files."
+        ]
+
+    policy = determine_simplicity_policy(
+        requirement=requirement,
+        profile=profile,
+    )
+
+    seen_paths: set[str] = set()
+    total_lines = 0
+    total_classes = 0
+    total_functions = 0
+    total_imports = 0
+    total_statements = 0
+
+    requirement_lower = requirement.lower()
+    class_requested = (
+        " class " in f" {requirement_lower} "
+        or "object-oriented" in requirement_lower
+        or "object oriented" in requirement_lower
+    )
+
+    for generated_file in artifact.files:
+        normalized_path = (
+            generated_file.path.replace("\\", "/")
+        )
+
+        if normalized_path in seen_paths:
+            score -= 30
+            issues.append(
+                f"Duplicate file path: {normalized_path}"
+            )
+
+        seen_paths.add(normalized_path)
+
+        if is_candidate_test_path(
+            normalized_path
+        ):
+            score -= 30
+            issues.append(
+                "Candidate contains a test file: "
+                f"{normalized_path}"
+            )
+            continue
+
+        content = generated_file.content.strip()
+
+        if not content:
+            score -= 50
+            issues.append(
+                f"Empty file: {normalized_path}"
+            )
+            continue
+
+        line_count = len(
+            generated_file.content.splitlines()
+        )
+
+        total_lines += line_count
+
+        if normalized_path.endswith(".py"):
+            try:
+                ast.parse(
+                    generated_file.content,
+                    filename=normalized_path,
+                )
+            except SyntaxError as error:
+                score -= 70
+                issues.append(
+                    "Python syntax error in "
+                    f"{normalized_path}: {error.msg}"
+                )
+                continue
+
+            (
+                classes,
+                functions,
+                imports,
+                statements,
+            ) = _python_complexity(
+                generated_file.content
+            )
+
+            total_classes += classes
+            total_functions += functions
+            total_imports += imports
+            total_statements += statements
+
+    if policy.is_simple_task:
+        extra_files = max(
+            0,
+            len(artifact.files)
+            - policy.maximum_source_files,
+        )
+
+        if extra_files:
+            score -= extra_files * 25
+            issues.append(
+                "Simple task contains unnecessary source files."
+            )
+
+        if total_lines > 100:
+            line_penalty = min(
+                30,
+                (total_lines - 100) // 5,
+            )
+            score -= line_penalty
+            issues.append(
+                f"Simple task is too long: {total_lines} lines."
+            )
+        elif total_lines <= 60:
+            score += 12
+        elif total_lines <= 100:
+            score += 5
+
+        if total_classes and not class_requested:
+            score -= total_classes * 20
+            issues.append(
+                "Simple task uses unrequested classes."
+            )
+
+        if total_imports > 2:
+            score -= (
+                total_imports - 2
+            ) * 5
+
+            issues.append(
+                "Simple task contains unnecessary imports."
+            )
+
+        if total_functions > 5:
+            score -= (
+                total_functions - 5
+            ) * 4
+
+            issues.append(
+                "Simple task contains too many functions."
+            )
+
+        if total_statements > 50:
+            score -= min(
+                20,
+                (total_statements - 50) // 2,
+            )
+
+            issues.append(
+                "Simple task contains unnecessary logic."
+            )
+
+        unnecessary_paths = {
+            "readme.md",
+            "requirements.txt",
+            "pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            "config.py",
+        }
+
+        for generated_file in artifact.files:
+            if (
+                generated_file.path.lower()
+                in unnecessary_paths
+            ):
+                score -= 15
+                issues.append(
+                    "Simple task contains unnecessary file: "
+                    f"{generated_file.path}"
+                )
+    else:
+        if len(artifact.files) <= 10:
+            score += 2
+
+    return max(score, 0), issues
+
+
+def generate_candidate(
+    requirement: str,
+    profile: TaskProfile,
+    plan: ImplementationPlan,
+    model: ModelConfig,
+) -> CandidateResult:
+    started_at = time.perf_counter()
+
+    try:
+        artifact = create_code(
+            requirement=requirement,
+            profile=profile,
+            plan=plan,
+            model_id=model.model_id,
+        )
+
+        artifact = remove_candidate_tests(
+            artifact
+        )
+
+        score, issues = validate_candidate(
+            artifact=artifact,
+            requirement=requirement,
+            profile=profile,
+        )
+
+        return CandidateResult(
+            model_id=model.model_id,
+            display_name=model.display_name,
+            provider=model.provider,
+            role=model.primary_role,
+            success=score > 0,
+            duration_seconds=round(
+                time.perf_counter()
+                - started_at,
+                2,
+            ),
+            artifact=artifact,
+            validation_score=score,
+            validation_issues=tuple(issues),
+            error=None,
+        )
+
+    except Exception as error:
+        return CandidateResult(
+            model_id=model.model_id,
+            display_name=model.display_name,
+            provider=model.provider,
+            role=model.primary_role,
+            success=False,
+            duration_seconds=round(
+                time.perf_counter()
+                - started_at,
+                2,
+            ),
+            artifact=None,
+            validation_score=0,
+            validation_issues=(),
+            error=str(error),
+        )
+
+
+def generate_candidates(
+    requirement: str,
+    profile: TaskProfile,
+    plan: ImplementationPlan,
+    models: Sequence[ModelConfig],
+) -> list[CandidateResult]:
+    if not models:
+        raise RuntimeError(
+            "No candidate models were selected by the router."
+        )
+
+    results: list[CandidateResult] = []
+
+    worker_count = min(
+        len(models),
+        MAX_PARALLEL_MODELS,
+    )
+
+    with ThreadPoolExecutor(
+        max_workers=worker_count,
+        thread_name_prefix="model-candidate",
+    ) as executor:
+        future_to_model = {
+            executor.submit(
+                generate_candidate,
+                requirement,
+                profile,
+                plan,
+                model,
+            ): model
+            for model in models
+        }
+
+        for future in as_completed(
+            future_to_model
+        ):
+            model = future_to_model[future]
+
+            try:
+                result = future.result()
+            except Exception as error:
+                result = CandidateResult(
+                    model_id=model.model_id,
+                    display_name=model.display_name,
+                    provider=model.provider,
+                    role=model.primary_role,
+                    success=False,
+                    duration_seconds=0,
+                    artifact=None,
+                    validation_score=0,
+                    validation_issues=(),
+                    error=str(error),
+                )
+
+            results.append(result)
+
+    priority_by_model = {
+        model.model_id: model.priority
+        for model in models
+    }
+
+    results.sort(
+        key=lambda candidate: (
+            priority_by_model.get(
+                candidate.model_id,
+                999,
+            )
+        )
+    )
+
+    return results
+
+
+def artifact_for_review(
+    artifact: CodeArtifact,
+) -> dict:
+    files: list[dict[str, str]] = []
+    used_characters = 0
+
+    for generated_file in artifact.files:
+        remaining = (
+            MAX_REVIEW_CONTENT_PER_CANDIDATE
+            - used_characters
+        )
+
+        if remaining <= 0:
+            break
+
+        content = generated_file.content[
+            :remaining
+        ]
+
+        used_characters += len(content)
+
+        files.append(
+            {
+                "path": generated_file.path,
+                "content": content,
+            }
+        )
+
+    return {
+        "files": files,
+        "notes": list(artifact.notes),
+    }
+
+
+def choose_fallback_candidate(
+    candidates: Sequence[CandidateResult],
+) -> CandidateResult:
+    valid_candidates = [
+        candidate
+        for candidate in candidates
+        if (
+            candidate.success
+            and candidate.artifact is not None
+        )
+    ]
+
+    if not valid_candidates:
+        errors = "\n".join(
+            (
+                f"- {candidate.model_id}: "
+                f"{candidate.error or candidate.validation_issues}"
+            )
+            for candidate in candidates
+        )
+
+        raise RuntimeError(
+            "All model candidates failed:\n"
+            f"{errors}"
+        )
+
+    return max(
+        valid_candidates,
+        key=lambda candidate: (
+            candidate.validation_score,
+            -len(
+                candidate.artifact.files
+                if candidate.artifact
+                else []
+            ),
+            -sum(
+                len(file.content.splitlines())
+                for file in (
+                    candidate.artifact.files
+                    if candidate.artifact
+                    else []
+                )
+            ),
+            -candidate.duration_seconds,
+        ),
+    )
+
+
+def review_candidates(
+    requirement: str,
+    profile: TaskProfile,
+    plan: ImplementationPlan,
+    candidates: Sequence[CandidateResult],
+    use_ai_reviewer: bool,
+) -> tuple[CandidateResult, str]:
+    valid_candidates = [
+        candidate
+        for candidate in candidates
+        if (
+            candidate.success
+            and candidate.artifact is not None
+        )
+    ]
+
+    if not valid_candidates:
+        fallback = choose_fallback_candidate(
+            candidates
+        )
+
+        return (
+            fallback,
+            "Used deterministic validation because no "
+            "AI-reviewable candidate was available.",
+        )
+
+    policy = determine_simplicity_policy(
+        requirement=requirement,
+        profile=profile,
+    )
+
+    if not use_ai_reviewer:
+        fallback = choose_fallback_candidate(
+            candidates
+        )
+
+        if policy.is_simple_task:
+            reason = (
+                "Quick mode selected the smallest valid implementation "
+                "with the strongest deterministic score."
+            )
+        else:
+            reason = (
+                "Quick mode selected the valid candidate with the "
+                "strongest deterministic score."
+            )
+
+        return fallback, reason
+
+    candidate_payload: list[dict] = []
+
+    for candidate in valid_candidates:
+        if candidate.artifact is None:
+            continue
+
+        candidate_payload.append(
+            {
+                "model_id": candidate.model_id,
+                "display_name": candidate.display_name,
+                "provider": candidate.provider,
+                "role": candidate.role,
+                "duration_seconds": (
+                    candidate.duration_seconds
+                ),
+                "validation_score": (
+                    candidate.validation_score
+                ),
+                "validation_issues": list(
+                    candidate.validation_issues
+                ),
+                "file_count": len(
+                    candidate.artifact.files
+                ),
+                "total_lines": sum(
+                    len(file.content.splitlines())
+                    for file
+                    in candidate.artifact.files
+                ),
+                "artifact": artifact_for_review(
+                    candidate.artifact
+                ),
+            }
+        )
+
+    reviewer = get_reviewer_model()
+
+    prompt = f"""
+Select the strongest implementation candidate.
+
+ORIGINAL REQUIREMENT:
+{requirement}
+
+SIMPLE TASK:
+{policy.is_simple_task}
+
+IMPLEMENTATION PLAN:
+{json.dumps(plan.implementation_steps, indent=2)}
+
+CANDIDATES:
+{json.dumps(candidate_payload, indent=2)}
+
+SELECTION RULES:
+1. The implementation must satisfy the original requirement.
+2. Correctness is mandatory.
+3. Prefer the smallest correct implementation.
+4. Penalize unrequested classes and abstractions.
+5. Penalize unnecessary files and dependencies.
+6. Penalize speculative features.
+7. For a simple task, one concise source file is preferred.
+8. More files do not make a candidate better.
+9. Do not reward architecture that the requirement does not need.
+10. The selected code must remain easy to test.
+
+Return only:
+
+{{
+  "selected_model_id": "exact successful model ID",
+  "reason": "short selection reason",
+  "scores": {{
+    "model ID": 0
+  }}
+}}
+""".strip()
+
+    try:
+        response = generate_response(
+            prompt=prompt,
+            model_id=reviewer.model_id,
+            system_prompt=(
+                "You are a senior code reviewer. "
+                "Select the smallest correct and maintainable solution. "
+                "Never reward unnecessary complexity. "
+                "Return only valid JSON."
+            ),
+            response_format="json",
+        )
+
+        data = extract_json(response)
+
+        selected_model_id = data.get(
+            "selected_model_id"
+        )
+
+        reason = str(
+            data.get(
+                "reason",
+                "Selected by the ensemble reviewer.",
+            )
+        ).strip()
+
+        for candidate in valid_candidates:
+            if (
+                candidate.model_id
+                == selected_model_id
+            ):
+                return candidate, reason
+
+    except Exception:
+        pass
+
+    fallback = choose_fallback_candidate(
+        candidates
+    )
+
+    return (
+        fallback,
+        "The reviewer response was unavailable or invalid. "
+        "Selected the smallest successful candidate with the "
+        "strongest deterministic score.",
+    )
+
+
+def create_ensemble_code(
+    requirement: str,
+    profile: TaskProfile,
+    plan: ImplementationPlan,
+    models: Sequence[ModelConfig],
+    use_ai_reviewer: bool = True,
+) -> EnsembleResult:
+    candidates = generate_candidates(
+        requirement=requirement,
+        profile=profile,
+        plan=plan,
+        models=models,
+    )
+
+    selected, reason = review_candidates(
+        requirement=requirement,
+        profile=profile,
+        plan=plan,
+        candidates=candidates,
+        use_ai_reviewer=use_ai_reviewer,
+    )
+
+    if selected.artifact is None:
+        raise RuntimeError(
+            "Selected candidate has no code artifact."
+        )
+
+    clean_selected_artifact = (
+        remove_candidate_tests(
+            selected.artifact
+        )
+    )
+
+    return EnsembleResult(
+        selected_artifact=clean_selected_artifact,
+        selected_model_id=selected.model_id,
+        selected_display_name=(
+            selected.display_name
+        ),
+        selection_reason=reason,
+        candidates=tuple(candidates),
+    )
+
+===== FILE: models\router.py =====
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from agents.requirement_analyzer import (
+    TaskProfile,
+)
+from models.registry import (
+    ExecutionMode,
+    ModelConfig,
+    get_ensemble_models,
+    get_model,
+)
+
+
+RequestedExecutionMode = Literal[
+    "auto",
+    "instant",
+    "quick",
+    "balanced",
+    "full",
+    "custom",
+]
+
+
+@dataclass(frozen=True)
+class RoutingDecision:
+    selected_model: ModelConfig
+
+    participating_models: tuple[
+        ModelConfig,
+        ...,
+    ]
+
+    execution_mode: ExecutionMode
+    score: int
+    reason: str
+    automatically_selected: bool
+
+
+def calculate_routing_score(
+    profile: TaskProfile,
+) -> int:
+    score = (
+        profile.complexity
+        + profile.reasoning_required
+    )
+
+    if profile.number_of_components >= 5:
+        score += 3
+    elif profile.number_of_components >= 3:
+        score += 2
+    elif profile.number_of_components >= 2:
+        score += 1
+
+    if profile.requires_database:
+        score += 3
+
+    if profile.requires_debugging:
+        score += 2
+
+    if len(profile.languages) > 1:
+        score += 3
+
+    real_frameworks = [
+        framework
+        for framework in profile.frameworks
+        if (
+            framework
+            and framework.strip().lower()
+            not in {
+                "none",
+                "no framework",
+                "n/a",
+            }
+        )
+    ]
+
+    if len(real_frameworks) > 1:
+        score += 2
+    elif len(real_frameworks) == 1:
+        score += 1
+
+    return score
+
+
+def _is_simple_profile(
+    profile: TaskProfile,
+    score: int,
+) -> bool:
+    real_frameworks = [
+        framework
+        for framework in profile.frameworks
+        if (
+            framework
+            and framework.strip().lower()
+            not in {
+                "none",
+                "no framework",
+                "n/a",
+            }
+        )
+    ]
+
+    return (
+        score <= 8
+        and profile.complexity <= 3
+        and profile.number_of_components <= 3
+        and len(profile.languages) <= 1
+        and not real_frameworks
+        and not profile.requires_database
+        and not profile.requires_debugging
+    )
+
+
+def _automatic_mode(
+    profile: TaskProfile,
+    score: int,
+) -> ExecutionMode:
+    if _is_simple_profile(
+        profile,
+        score,
+    ):
+        return "instant"
+
+    if score <= 11:
+        return "quick"
+
+    if score <= 17:
+        return "balanced"
+
+    return "full"
+
+
+def _lead_model_for_mode(
+    execution_mode: ExecutionMode,
+    participating_models: tuple[
+        ModelConfig,
+        ...,
+    ],
+) -> ModelConfig:
+    if execution_mode in {
+        "instant",
+        "quick",
+    }:
+        return participating_models[0]
+
+    if execution_mode == "custom":
+        return participating_models[0]
+
+    return get_model("qwen_balanced")
+
+
+def _routing_reason(
+    execution_mode: ExecutionMode,
+    automatically_selected: bool,
+    participating_models: tuple[
+        ModelConfig,
+        ...,
+    ],
+) -> str:
+    selection_type = (
+        "automatically selected"
+        if automatically_selected
+        else "selected by the user"
+    )
+
+    model_names = ", ".join(
+        model.display_name
+        for model in participating_models
+    )
+
+    if execution_mode == "instant":
+        return (
+            f"Instant mode was {selection_type}. "
+            "One lightweight coding model generates "
+            "the solution without ensemble review."
+        )
+
+    if execution_mode == "quick":
+        return (
+            f"Quick mode was {selection_type}. "
+            f"Fast candidates: {model_names}."
+        )
+
+    if execution_mode == "balanced":
+        return (
+            f"Balanced mode was {selection_type}. "
+            f"Model team: {model_names}."
+        )
+
+    if execution_mode == "custom":
+        return (
+            "Custom mode was selected by the user. "
+            f"Selected model team: {model_names}."
+        )
+
+    return (
+        f"Full mode was {selection_type}. "
+        f"Four coding models run simultaneously: "
+        f"{model_names}."
+    )
+
+
+def route_model(
+    profile: TaskProfile,
+    requested_mode: (
+        RequestedExecutionMode | None
+    ) = "auto",
+    selected_model_ids: (
+        list[str] | tuple[str, ...] | None
+    ) = None,
+) -> RoutingDecision:
+    score = calculate_routing_score(
+        profile
+    )
+
+    normalized_mode = (
+        requested_mode or "auto"
+    )
+
+    valid_modes = {
+        "auto",
+        "instant",
+        "quick",
+        "balanced",
+        "full",
+        "custom",
+    }
+
+    if normalized_mode not in valid_modes:
+        raise ValueError(
+            "Unknown execution mode: "
+            f"{normalized_mode}"
+        )
+
+    automatically_selected = (
+        normalized_mode == "auto"
+    )
+
+    if automatically_selected:
+        execution_mode = _automatic_mode(
+            profile,
+            score,
+        )
+    else:
+        execution_mode = normalized_mode
+
+    participating_models = tuple(
+        get_ensemble_models(
+            mode=execution_mode,
+            custom_model_ids=(
+                selected_model_ids
+            ),
+        )
+    )
+
+    if not participating_models:
+        raise ValueError(
+            "No models were selected."
+        )
+
+    lead_model = _lead_model_for_mode(
+        execution_mode,
+        participating_models,
+    )
+
+    return RoutingDecision(
+        selected_model=lead_model,
+        participating_models=(
+            participating_models
+        ),
+        execution_mode=execution_mode,
+        score=score,
+        reason=_routing_reason(
+            execution_mode,
+            automatically_selected,
+            participating_models,
+        ),
+        automatically_selected=(
+            automatically_selected
+        ),
+    )

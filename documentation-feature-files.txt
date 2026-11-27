@@ -1,0 +1,1654 @@
+
+===== FILE: backend\app.py =====
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    status,
+)
+from fastapi.middleware.cors import (
+    CORSMiddleware,
+)
+from fastapi.responses import FileResponse
+
+from backend.chat_routes import (
+    router as chat_router,
+)
+from backend.edit_routes import (
+    router as edit_router,
+)
+from backend.file_service import (
+    create_project_archive,
+)
+from backend.project_service import (
+    create_project_job,
+    get_available_models,
+    get_project_job,
+    list_project_jobs,
+)
+from backend.quality_routes import (
+    router as quality_router,
+)
+from backend.rollback_routes import (
+    router as rollback_router,
+)
+from backend.schemas import (
+    ModelListResponse,
+    ProjectCreateRequest,
+    ProjectCreateResponse,
+    ProjectStatusResponse,
+)
+from backend.version_routes import (
+    router as version_router,
+)
+
+
+app = FastAPI(
+    title="Multi-Model Coding Agent API",
+    description=(
+        "Local multi-model agentic coding platform "
+        "with generation, testing, debugging, "
+        "editing, chat, version history, rollback, "
+        "quality analysis and project downloads."
+    ),
+    version="2.3.0",
+)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+app.include_router(edit_router)
+app.include_router(version_router)
+app.include_router(quality_router)
+
+app.include_router(
+    chat_router,
+    prefix="/api",
+)
+
+app.include_router(
+    rollback_router,
+    prefix="/api",
+)
+
+
+@app.get("/")
+def root() -> dict[str, str]:
+    return {
+        "message": (
+            "Multi-Model Coding Agent API"
+        ),
+        "documentation": "/docs",
+        "health": "/api/health",
+        "models": "/api/models",
+        "projects": "/api/projects",
+        "project_edit": (
+            "/api/projects/{job_id}/edit"
+        ),
+        "project_chat": (
+            "/api/projects/{job_id}/messages"
+        ),
+        "project_conversation": (
+            "/api/projects/{job_id}/conversation"
+        ),
+        "project_versions": (
+            "/api/projects/{job_id}/versions"
+        ),
+        "compare_versions": (
+            "/api/projects/{job_id}/"
+            "versions/compare"
+        ),
+        "rollback_version": (
+            "/api/projects/{job_id}/versions/"
+            "{version_number}/rollback"
+        ),
+        "project_quality": (
+            "/api/projects/{job_id}/quality"
+        ),
+    }
+
+
+@app.get("/api/health")
+def health_check() -> dict[str, str]:
+    return {
+        "status": "healthy",
+        "service": (
+            "multi-model-coding-agent"
+        ),
+        "api_version": "2.3.0",
+    }
+
+
+@app.get(
+    "/api/models",
+    response_model=ModelListResponse,
+)
+def list_available_models() -> ModelListResponse:
+    try:
+        model_data = (
+            get_available_models()
+        )
+
+        return ModelListResponse(
+            **model_data
+        )
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=(
+                status
+                .HTTP_503_SERVICE_UNAVAILABLE
+            ),
+            detail=(
+                "Could not read available "
+                f"models: {error}"
+            ),
+        ) from error
+
+
+@app.post(
+    "/api/projects",
+    response_model=ProjectCreateResponse,
+    status_code=(
+        status.HTTP_202_ACCEPTED
+    ),
+)
+def create_project(
+    request: ProjectCreateRequest,
+) -> ProjectCreateResponse:
+    try:
+        request.validate_model_selection()
+
+        job = create_project_job(
+            prompt=request.prompt,
+            max_debug_attempts=(
+                request.max_debug_attempts
+            ),
+            max_test_repair_attempts=(
+                request
+                .max_test_repair_attempts
+            ),
+            execution_mode=(
+                request.execution_mode
+            ),
+            selected_models=(
+                request.selected_models
+            ),
+        )
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_400_BAD_REQUEST
+            ),
+            detail=str(error),
+        ) from error
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=(
+                status
+                .HTTP_500_INTERNAL_SERVER_ERROR
+            ),
+            detail=(
+                "Could not create project "
+                f"job: {error}"
+            ),
+        ) from error
+
+    return ProjectCreateResponse(
+        job_id=str(job["job_id"]),
+        status=job["status"],
+        message=(
+            "Project generation job created."
+        ),
+    )
+
+
+@app.get(
+    "/api/projects",
+    response_model=list[
+        ProjectStatusResponse
+    ],
+)
+def list_projects() -> list[
+    ProjectStatusResponse
+]:
+    try:
+        jobs = list_project_jobs()
+
+        return [
+            ProjectStatusResponse(
+                **job
+            )
+            for job in jobs
+        ]
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=(
+                status
+                .HTTP_500_INTERNAL_SERVER_ERROR
+            ),
+            detail=(
+                "Could not read project "
+                f"history: {error}"
+            ),
+        ) from error
+
+
+@app.get(
+    "/api/projects/{job_id}",
+    response_model=ProjectStatusResponse,
+)
+def get_project(
+    job_id: str,
+) -> ProjectStatusResponse:
+    clean_job_id = job_id.strip()
+
+    if not clean_job_id:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_400_BAD_REQUEST
+            ),
+            detail=(
+                "Project job ID cannot be empty."
+            ),
+        )
+
+    job = get_project_job(
+        clean_job_id
+    )
+
+    if job is None:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_404_NOT_FOUND
+            ),
+            detail=(
+                "Project job was not found."
+            ),
+        )
+
+    return ProjectStatusResponse(
+        **job
+    )
+
+
+@app.get(
+    "/api/projects/{job_id}/download"
+)
+def download_project(
+    job_id: str,
+) -> FileResponse:
+    clean_job_id = job_id.strip()
+
+    if not clean_job_id:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_400_BAD_REQUEST
+            ),
+            detail=(
+                "Project job ID cannot be empty."
+            ),
+        )
+
+    job = get_project_job(
+        clean_job_id
+    )
+
+    if job is None:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_404_NOT_FOUND
+            ),
+            detail=(
+                "Project job was not found."
+            ),
+        )
+
+    if (
+        job.get("status") != "completed"
+        or job.get("success") is not True
+    ):
+        raise HTTPException(
+            status_code=(
+                status.HTTP_409_CONFLICT
+            ),
+            detail=(
+                "Project must complete "
+                "successfully before it can "
+                "be downloaded."
+            ),
+        )
+
+    project_directory = job.get(
+        "project_directory"
+    )
+
+    if not project_directory:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_404_NOT_FOUND
+            ),
+            detail=(
+                "Generated project directory "
+                "is missing."
+            ),
+        )
+
+    resolved_directory = Path(
+        str(project_directory)
+    ).resolve()
+
+    if not resolved_directory.is_dir():
+        raise HTTPException(
+            status_code=(
+                status.HTTP_404_NOT_FOUND
+            ),
+            detail=(
+                "Generated project files "
+                "could not be found."
+            ),
+        )
+
+    try:
+        archive_path = (
+            create_project_archive(
+                job_id=clean_job_id,
+                project_directory=(
+                    resolved_directory
+                ),
+            )
+        )
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_400_BAD_REQUEST
+            ),
+            detail=str(error),
+        ) from error
+
+    except OSError as error:
+        raise HTTPException(
+            status_code=(
+                status
+                .HTTP_500_INTERNAL_SERVER_ERROR
+            ),
+            detail=(
+                "Could not create project "
+                f"archive: {error}"
+            ),
+        ) from error
+
+    return FileResponse(
+        path=archive_path,
+        media_type="application/zip",
+        filename=(
+            "forge-agent-project-"
+            f"{clean_job_id[:8]}.zip"
+        ),
+    )
+
+
+@app.get(
+    "/api/projects/{job_id}/details"
+)
+def get_project_details(
+    job_id: str,
+) -> dict[str, Any]:
+    clean_job_id = job_id.strip()
+
+    if not clean_job_id:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_400_BAD_REQUEST
+            ),
+            detail=(
+                "Project job ID cannot be empty."
+            ),
+        )
+
+    job = get_project_job(
+        clean_job_id
+    )
+
+    if job is None:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_404_NOT_FOUND
+            ),
+            detail=(
+                "Project job was not found."
+            ),
+        )
+
+    return {
+        "job_id": clean_job_id,
+        "job_type": job.get(
+            "job_type",
+            "project_generation",
+        ),
+        "parent_job_id": job.get(
+            "parent_job_id"
+        ),
+        "root_job_id": job.get(
+            "root_job_id",
+            clean_job_id,
+        ),
+        "edit_instruction": job.get(
+            "edit_instruction"
+        ),
+        "restored_version": job.get(
+            "restored_version"
+        ),
+        "status": job.get(
+            "status"
+        ),
+        "success": job.get(
+            "success"
+        ),
+        "project_directory": job.get(
+            "project_directory"
+        ),
+        "download_available": job.get(
+            "download_available",
+            False,
+        ),
+    }
+
+===== FILE: backend\project_repository.py =====
+
+from __future__ import annotations
+
+import json
+from datetime import (
+    datetime,
+    timezone,
+)
+from typing import Any
+
+from backend.database import (
+    database_connection,
+    initialize_database,
+)
+
+
+def utc_now() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .isoformat()
+    )
+
+
+def _serialize(
+    value: Any,
+) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        default=str,
+        separators=(",", ":"),
+    )
+
+
+def _deserialize(
+    value: str,
+) -> Any:
+    return json.loads(value)
+
+
+def save_project(
+    project: dict[str, Any],
+    prompt: str | None = None,
+) -> None:
+    initialize_database()
+
+    job_id = str(
+        project["job_id"]
+    )
+
+    existing = get_project(
+        job_id
+    )
+
+    created_at = (
+        str(
+            existing.get(
+                "created_at"
+            )
+        )
+        if existing
+        else utc_now()
+    )
+
+    updated_at = utc_now()
+
+    stored_prompt = (
+        prompt
+        if prompt is not None
+        else str(
+            project.get(
+                "prompt",
+                existing.get(
+                    "prompt",
+                    "",
+                )
+                if existing
+                else "",
+            )
+        )
+    )
+
+    stored_project = dict(
+        project
+    )
+
+    stored_project["prompt"] = (
+        stored_prompt
+    )
+
+    stored_project["created_at"] = (
+        created_at
+    )
+
+    stored_project["updated_at"] = (
+        updated_at
+    )
+
+    success_value = (
+        stored_project.get(
+            "success"
+        )
+    )
+
+    if success_value is None:
+        database_success = None
+    else:
+        database_success = (
+            1
+            if bool(success_value)
+            else 0
+        )
+
+    with database_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO projects (
+                job_id,
+                prompt,
+                status,
+                requested_execution_mode,
+                execution_mode,
+                selected_model,
+                selected_model_name,
+                success,
+                project_directory,
+                data_json,
+                created_at,
+                updated_at
+            )
+            VALUES (
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?
+            )
+            ON CONFLICT(job_id)
+            DO UPDATE SET
+                prompt = excluded.prompt,
+                status = excluded.status,
+                requested_execution_mode =
+                    excluded.requested_execution_mode,
+                execution_mode =
+                    excluded.execution_mode,
+                selected_model =
+                    excluded.selected_model,
+                selected_model_name =
+                    excluded.selected_model_name,
+                success = excluded.success,
+                project_directory =
+                    excluded.project_directory,
+                data_json =
+                    excluded.data_json,
+                updated_at =
+                    excluded.updated_at
+            """,
+            (
+                job_id,
+                stored_prompt,
+                str(
+                    stored_project.get(
+                        "status",
+                        "queued",
+                    )
+                ),
+                str(
+                    stored_project.get(
+                        "requested_execution_mode",
+                        "auto",
+                    )
+                ),
+                stored_project.get(
+                    "execution_mode"
+                ),
+                stored_project.get(
+                    "selected_model"
+                ),
+                stored_project.get(
+                    "selected_model_name"
+                ),
+                database_success,
+                stored_project.get(
+                    "project_directory"
+                ),
+                _serialize(
+                    stored_project
+                ),
+                created_at,
+                updated_at,
+            ),
+        )
+
+    save_model_candidates(
+        job_id=job_id,
+        candidates=(
+            stored_project.get(
+                "model_candidates",
+                [],
+            )
+            or []
+        ),
+    )
+
+
+def get_project(
+    job_id: str,
+) -> dict[str, Any] | None:
+    initialize_database()
+
+    with database_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT data_json
+            FROM projects
+            WHERE job_id = ?
+            """,
+            (
+                job_id,
+            ),
+        ).fetchone()
+
+    if row is None:
+        return None
+
+    data = _deserialize(
+        str(row["data_json"])
+    )
+
+    if not isinstance(
+        data,
+        dict,
+    ):
+        return None
+
+    return data
+
+
+def list_projects(
+    limit: int = 100,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    initialize_database()
+
+    safe_limit = max(
+        1,
+        min(limit, 500),
+    )
+
+    safe_offset = max(
+        0,
+        offset,
+    )
+
+    with database_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT data_json
+            FROM projects
+            ORDER BY updated_at DESC
+            LIMIT ?
+            OFFSET ?
+            """,
+            (
+                safe_limit,
+                safe_offset,
+            ),
+        ).fetchall()
+
+    projects: list[
+        dict[str, Any]
+    ] = []
+
+    for row in rows:
+        data = _deserialize(
+            str(row["data_json"])
+        )
+
+        if isinstance(
+            data,
+            dict,
+        ):
+            projects.append(data)
+
+    return projects
+
+
+def delete_project(
+    job_id: str,
+) -> bool:
+    initialize_database()
+
+    with database_connection() as connection:
+        cursor = connection.execute(
+            """
+            DELETE FROM projects
+            WHERE job_id = ?
+            """,
+            (
+                job_id,
+            ),
+        )
+
+        return cursor.rowcount > 0
+
+
+def save_model_candidates(
+    job_id: str,
+    candidates: list[
+        dict[str, Any]
+    ],
+) -> None:
+    if not candidates:
+        return
+
+    initialize_database()
+    created_at = utc_now()
+
+    with database_connection() as connection:
+        for candidate in candidates:
+            model_id = str(
+                candidate.get(
+                    "model_id",
+                    "unknown",
+                )
+            )
+
+            connection.execute(
+                """
+                INSERT INTO
+                model_candidates (
+                    job_id,
+                    model_id,
+                    display_name,
+                    provider,
+                    role,
+                    success,
+                    duration_seconds,
+                    validation_score,
+                    candidate_json,
+                    created_at
+                )
+                VALUES (
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?
+                )
+                ON CONFLICT(
+                    job_id,
+                    model_id
+                )
+                DO UPDATE SET
+                    display_name =
+                        excluded.display_name,
+                    provider =
+                        excluded.provider,
+                    role =
+                        excluded.role,
+                    success =
+                        excluded.success,
+                    duration_seconds =
+                        excluded.duration_seconds,
+                    validation_score =
+                        excluded.validation_score,
+                    candidate_json =
+                        excluded.candidate_json
+                """,
+                (
+                    job_id,
+                    model_id,
+                    str(
+                        candidate.get(
+                            "display_name",
+                            model_id,
+                        )
+                    ),
+                    str(
+                        candidate.get(
+                            "provider",
+                            "Local",
+                        )
+                    ),
+                    str(
+                        candidate.get(
+                            "role",
+                            "Candidate",
+                        )
+                    ),
+                    (
+                        1
+                        if candidate.get(
+                            "success",
+                            False,
+                        )
+                        else 0
+                    ),
+                    float(
+                        candidate.get(
+                            "duration_seconds",
+                            0,
+                        )
+                        or 0
+                    ),
+                    int(
+                        candidate.get(
+                            "validation_score",
+                            0,
+                        )
+                        or 0
+                    ),
+                    _serialize(
+                        candidate
+                    ),
+                    created_at,
+                ),
+            )
+
+
+def get_model_candidates(
+    job_id: str,
+) -> list[dict[str, Any]]:
+    initialize_database()
+
+    with database_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT candidate_json
+            FROM model_candidates
+            WHERE job_id = ?
+            ORDER BY validation_score DESC
+            """,
+            (
+                job_id,
+            ),
+        ).fetchall()
+
+    candidates: list[
+        dict[str, Any]
+    ] = []
+
+    for row in rows:
+        data = _deserialize(
+            str(
+                row[
+                    "candidate_json"
+                ]
+            )
+        )
+
+        if isinstance(
+            data,
+            dict,
+        ):
+            candidates.append(data)
+
+    return candidates
+
+
+def create_project_version(
+    job_id: str,
+    files: list[
+        dict[str, Any]
+    ],
+    instruction: str | None = None,
+    result: (
+        dict[str, Any] | None
+    ) = None,
+) -> int:
+    initialize_database()
+
+    with database_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT COALESCE(
+                MAX(version_number),
+                0
+            ) AS latest_version
+            FROM project_versions
+            WHERE job_id = ?
+            """,
+            (
+                job_id,
+            ),
+        ).fetchone()
+
+        latest_version = (
+            int(
+                row["latest_version"]
+            )
+            if row is not None
+            else 0
+        )
+
+        version_number = (
+            latest_version + 1
+        )
+
+        connection.execute(
+            """
+            INSERT INTO project_versions (
+                job_id,
+                version_number,
+                instruction,
+                files_json,
+                result_json,
+                created_at
+            )
+            VALUES (
+                ?,
+                ?,
+                ?,
+                ?,
+                ?,
+                ?
+            )
+            """,
+            (
+                job_id,
+                version_number,
+                instruction,
+                _serialize(files),
+                (
+                    _serialize(result)
+                    if result is not None
+                    else None
+                ),
+                utc_now(),
+            ),
+        )
+
+    return version_number
+
+
+def list_project_versions(
+    job_id: str,
+) -> list[dict[str, Any]]:
+    initialize_database()
+
+    with database_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT
+                version_number,
+                instruction,
+                files_json,
+                result_json,
+                created_at
+            FROM project_versions
+            WHERE job_id = ?
+            ORDER BY version_number DESC
+            """,
+            (
+                job_id,
+            ),
+        ).fetchall()
+
+    versions: list[
+        dict[str, Any]
+    ] = []
+
+    for row in rows:
+        raw_result = row[
+            "result_json"
+        ]
+
+        versions.append(
+            {
+                "version_number": int(
+                    row[
+                        "version_number"
+                    ]
+                ),
+                "instruction": row[
+                    "instruction"
+                ],
+                "files": _deserialize(
+                    str(
+                        row[
+                            "files_json"
+                        ]
+                    )
+                ),
+                "result": (
+                    _deserialize(
+                        str(raw_result)
+                    )
+                    if raw_result
+                    else None
+                ),
+                "created_at": str(
+                    row[
+                        "created_at"
+                    ]
+                ),
+            }
+        )
+
+    return versions
+
+===== FILE: backend\quality_routes.py =====
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import (
+    APIRouter,
+    HTTPException,
+    status,
+)
+
+from backend.project_service import (
+    get_project_job,
+)
+from validation.quality_analyzer import (
+    analyze_project_quality,
+)
+
+
+router = APIRouter(
+    prefix="/api",
+    tags=["project quality"],
+)
+
+
+@router.get(
+    "/projects/{job_id}/quality"
+)
+def get_project_quality(
+    job_id: str,
+) -> dict[str, Any]:
+    clean_job_id = job_id.strip()
+
+    if not clean_job_id:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_400_BAD_REQUEST
+            ),
+            detail=(
+                "Project job ID cannot be empty."
+            ),
+        )
+
+    project = get_project_job(
+        clean_job_id
+    )
+
+    if project is None:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_404_NOT_FOUND
+            ),
+            detail="Project was not found.",
+        )
+
+    project_directory = (
+        project.get(
+            "project_directory"
+        )
+    )
+
+    if not project_directory:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_409_CONFLICT
+            ),
+            detail=(
+                "Project files are not available "
+                "for quality analysis."
+            ),
+        )
+
+    resolved_directory = Path(
+        str(project_directory)
+    ).resolve()
+
+    if not resolved_directory.is_dir():
+        raise HTTPException(
+            status_code=(
+                status.HTTP_404_NOT_FOUND
+            ),
+            detail=(
+                "Generated project directory "
+                "was not found."
+            ),
+        )
+
+    try:
+        report = analyze_project_quality(
+            resolved_directory
+        )
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_400_BAD_REQUEST
+            ),
+            detail=str(error),
+        ) from error
+
+    except OSError as error:
+        raise HTTPException(
+            status_code=(
+                status
+                .HTTP_500_INTERNAL_SERVER_ERROR
+            ),
+            detail=(
+                "Could not analyze project "
+                f"files: {error}"
+            ),
+        ) from error
+
+    report_data = report.to_dict()
+
+    return {
+        "job_id": clean_job_id,
+        "status": project.get(
+            "status"
+        ),
+        "selected_model": (
+            project.get(
+                "selected_model"
+            )
+        ),
+        "selected_model_name": (
+            project.get(
+                "selected_model_name"
+            )
+        ),
+        **report_data,
+    }
+
+===== FILE: backend\file_service.py =====
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+
+READABLE_EXTENSIONS = {
+    ".py",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".java",
+    ".c",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".cs",
+    ".go",
+    ".rs",
+    ".php",
+    ".html",
+    ".css",
+    ".json",
+    ".md",
+    ".txt",
+    ".yaml",
+    ".yml",
+    ".toml",
+}
+
+IGNORED_DIRECTORIES = {
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    "node_modules",
+    ".venv",
+    "venv",
+}
+
+MAX_FILE_SIZE = 100_000
+MAX_TOTAL_SIZE = 500_000
+
+
+LANGUAGE_MAP = {
+    ".py": "python",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".java": "java",
+    ".c": "c",
+    ".cpp": "cpp",
+    ".h": "cpp",
+    ".hpp": "cpp",
+    ".cs": "csharp",
+    ".go": "go",
+    ".rs": "rust",
+    ".php": "php",
+    ".html": "html",
+    ".css": "css",
+    ".json": "json",
+    ".md": "markdown",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".toml": "toml",
+    ".txt": "plaintext",
+}
+
+
+def language_for_path(file_path: Path) -> str:
+    return LANGUAGE_MAP.get(
+        file_path.suffix.lower(),
+        "plaintext",
+    )
+
+
+def read_generated_files(
+    project_directory: str | Path,
+) -> list[dict[str, str]]:
+    root = Path(project_directory).resolve()
+
+    if not root.exists() or not root.is_dir():
+        return []
+
+    generated_files: list[dict[str, str]] = []
+    total_size = 0
+
+    for file_path in sorted(root.rglob("*")):
+        if not file_path.is_file():
+            continue
+
+        relative_path = file_path.relative_to(root)
+
+        if any(
+            part.lower() in IGNORED_DIRECTORIES
+            for part in relative_path.parts
+        ):
+            continue
+
+        if (
+            file_path.suffix.lower()
+            not in READABLE_EXTENSIONS
+        ):
+            continue
+
+        try:
+            file_size = file_path.stat().st_size
+        except OSError:
+            continue
+
+        if file_size > MAX_FILE_SIZE:
+            continue
+
+        total_size += file_size
+
+        if total_size > MAX_TOTAL_SIZE:
+            break
+
+        try:
+            content = file_path.read_text(
+                encoding="utf-8"
+            )
+        except (UnicodeDecodeError, OSError):
+            continue
+
+        generated_files.append(
+            {
+                "path": relative_path.as_posix(),
+                "content": content,
+                "language": language_for_path(
+                    file_path
+                ),
+            }
+        )
+
+    return generated_files
+
+
+def create_project_archive(
+    job_id: str,
+    project_directory: str | Path,
+) -> Path:
+    project_path = Path(project_directory).resolve()
+    runs_root = Path("generated/runs").resolve()
+
+    if not project_path.exists() or not project_path.is_dir():
+        raise ValueError(
+            "Generated project directory does not exist."
+        )
+
+    try:
+        project_path.relative_to(runs_root)
+    except ValueError as error:
+        raise ValueError(
+            "Project is outside the generated runs directory."
+        ) from error
+
+    downloads_directory = Path(
+        "generated/downloads"
+    ).resolve()
+
+    downloads_directory.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    archive_base = downloads_directory / job_id
+
+    archive_path = Path(
+        shutil.make_archive(
+            base_name=str(archive_base),
+            format="zip",
+            root_dir=str(project_path),
+        )
+    )
+
+    return archive_path
+
+===== FILE: backend\schemas.py =====
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import (
+    BaseModel,
+    Field,
+    field_validator,
+)
+
+
+JobStatus = Literal[
+    "queued",
+    "running",
+    "completed",
+    "failed",
+]
+
+RequestedExecutionMode = Literal[
+    "auto",
+    "instant",
+    "quick",
+    "balanced",
+    "full",
+    "custom",
+]
+
+ExecutionMode = Literal[
+    "instant",
+    "quick",
+    "balanced",
+    "full",
+    "custom",
+]
+
+
+class ProjectCreateRequest(BaseModel):
+    prompt: str = Field(
+        min_length=5,
+        max_length=20_000,
+    )
+
+    execution_mode: RequestedExecutionMode = "auto"
+
+    selected_models: list[str] = Field(
+        default_factory=list,
+        max_length=4,
+    )
+
+    max_debug_attempts: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+    )
+
+    max_test_repair_attempts: int = Field(
+        default=3,
+        ge=0,
+        le=5,
+    )
+
+    @field_validator("prompt")
+    @classmethod
+    def normalize_prompt(
+        cls,
+        value: str,
+    ) -> str:
+        normalized = value.strip()
+
+        if not normalized:
+            raise ValueError(
+                "Prompt cannot be empty."
+            )
+
+        return normalized
+
+    @field_validator("selected_models")
+    @classmethod
+    def normalize_selected_models(
+        cls,
+        value: list[str],
+    ) -> list[str]:
+        unique_models: list[str] = []
+
+        for model_id in value:
+            normalized = model_id.strip()
+
+            if (
+                normalized
+                and normalized
+                not in unique_models
+            ):
+                unique_models.append(
+                    normalized
+                )
+
+        if len(unique_models) > 4:
+            raise ValueError(
+                "A maximum of four models "
+                "can be selected."
+            )
+
+        return unique_models
+
+    def validate_model_selection(
+        self,
+    ) -> None:
+        if (
+            self.execution_mode == "custom"
+            and not self.selected_models
+        ):
+            raise ValueError(
+                "Custom mode requires at "
+                "least one selected model."
+            )
+
+
+class ProjectCreateResponse(BaseModel):
+    job_id: str
+    status: JobStatus
+    message: str
+
+
+class AgentEventResponse(BaseModel):
+    stage: str
+    message: str
+
+
+class GeneratedFileResponse(BaseModel):
+    path: str
+    content: str
+    language: str
+
+
+class ModelCandidateResponse(BaseModel):
+    model_id: str
+    display_name: str
+    provider: str
+    role: str
+    success: bool
+    duration_seconds: float
+    validation_score: int
+
+    validation_issues: list[str] = Field(
+        default_factory=list,
+    )
+
+    files: list[
+        GeneratedFileResponse
+    ] = Field(
+        default_factory=list,
+    )
+
+    error: str | None = None
+
+
+class AvailableModelResponse(BaseModel):
+    model_id: str
+    display_name: str
+    provider: str
+    tier: str
+    primary_role: str
+    installed: bool
+    priority: int
+
+
+class ModelListResponse(BaseModel):
+    models: list[
+        AvailableModelResponse
+    ] = Field(
+        default_factory=list,
+    )
+
+    maximum_selected_models: int = 4
+
+
+class ProjectStatusResponse(BaseModel):
+    job_id: str
+    prompt: str = ""
+
+    status: JobStatus
+
+    current_stage: str
+    current_message: str
+
+    created_at: str | None = None
+    updated_at: str | None = None
+
+    success: bool | None = None
+
+    requested_execution_mode: (
+        RequestedExecutionMode
+    ) = "auto"
+
+    requested_models: list[str] = Field(
+        default_factory=list,
+    )
+
+    execution_mode: (
+        ExecutionMode | None
+    ) = None
+
+    selected_model: str | None = None
+    selected_model_name: str | None = None
+
+    routing_reason: str | None = None
+    selection_reason: str | None = None
+
+    participating_models: list[str] = Field(
+        default_factory=list,
+    )
+
+    model_candidates: list[
+        ModelCandidateResponse
+    ] = Field(
+        default_factory=list,
+    )
+
+    project_directory: str | None = None
+
+    debugger_attempts: int = 0
+    test_repair_attempts: int = 0
+
+    implementation_steps: list[str] = Field(
+        default_factory=list,
+    )
+
+    files: list[
+        GeneratedFileResponse
+    ] = Field(
+        default_factory=list,
+    )
+
+    events: list[
+        AgentEventResponse
+    ] = Field(
+        default_factory=list,
+    )
+
+    execution_stdout: str = ""
+    execution_stderr: str = ""
+
+    download_available: bool = False
+    download_url: str | None = None
+
+    error: str | None = None

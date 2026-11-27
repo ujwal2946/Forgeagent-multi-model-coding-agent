@@ -1,0 +1,2754 @@
+﻿================ FILE: agents\tester.py ================
+from __future__ import annotations
+
+import ast
+import builtins
+import json
+import logging
+import math
+import re
+import symtable
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path, PurePosixPath
+from typing import Callable
+
+from agents.artifact_parser import parse_artifact_response
+from agents.coder import GeneratedFile, validate_file_path
+from ollama_client import (
+    OllamaTruncatedResponseError,
+    generate_response,
+)
+
+
+MAX_PROJECT_FILES = 30
+MAX_PROJECT_CONTENT = 200_000
+MAX_TEST_FILE_SIZE = 100_000
+# The test stage owns this entire model budget: one initial artifact and one
+# correction artifact at most.  Each logical request below additionally caps
+# the shared transport client at one HTTP request.
+MAX_TEST_GENERATION_REQUESTS = 4
+MAX_TEST_BATCH_ATTEMPTS = 2
+TEST_BATCH_OUTPUT_TOKENS = 1536
+# This is a stage budget, not a transport retry timeout. A correction may use
+# only the time left after the initial artifact was rejected.
+TEST_GENERATION_TIME_BUDGET_SECONDS = 300
+SMALL_TASK_MAX_SOURCE_BYTES = 12_000
+SMALL_TASK_MAX_SOURCE_FILES = 3
+SMALL_TASK_MAX_REQUIREMENT_CHARS = 1_500
+
+logger = logging.getLogger(__name__)
+
+SUPPORTED_EXTENSIONS = {
+    ".py", ".json", ".txt", ".md", ".toml", ".yaml", ".yml",
+}
+
+IGNORED_DIRECTORIES = {
+    ".git", ".venv", "venv", "node_modules",
+    "__pycache__", ".pytest_cache", ".forgeagent",
+}
+
+
+@dataclass(frozen=True)
+class TestFile:
+    path: str
+    content: str
+
+
+@dataclass(frozen=True)
+class TestArtifact:
+    files: list[TestFile]
+    test_cases: list[str]
+
+
+@dataclass(frozen=True)
+class TestBatch:
+    """One small, independently executable behaviour test request."""
+
+    purpose: str
+    test_path: str
+    source_files: list[GeneratedFile]
+
+
+@dataclass
+class TestGenerationBudget:
+    maximum_requests: int = MAX_TEST_GENERATION_REQUESTS
+    used_requests: int = 0
+
+    def consume(self) -> int:
+        if self.used_requests >= self.maximum_requests:
+            raise RuntimeError("Test-generation request budget exhausted.")
+
+        self.used_requests += 1
+        return self.used_requests
+
+
+def _is_small_test_task(
+    requirement: str,
+    project_files: list[GeneratedFile],
+) -> bool:
+    """Keep the concise contract for a genuinely small source task."""
+    source_bytes = sum(
+        len(file.content.encode("utf-8"))
+        for file in project_files
+    )
+
+
+def _safe_test_name(value: str) -> str:
+    normalized = re.sub(r"[^a-zA-Z0-9_]+", "_", value).strip("_").lower()
+    return normalized[:60] or "application"
+
+
+def _local_imports(source: GeneratedFile) -> set[str]:
+    """Find direct local imports so a batch has the API it needs, not a suite."""
+    try:
+        tree = ast.parse(source.content, filename=source.path)
+    except SyntaxError:
+        return set()
+
+    imports: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.add(node.module)
+    return imports
+
+
+def _build_test_batches(project_files: list[GeneratedFile]) -> list[TestBatch]:
+    """Split public source API into bounded, behavior-sized pytest batches."""
+    modules = {
+        _module_name_for_source(source): source
+        for source in project_files
+        if source.path.lower().endswith(".py")
+        and _module_name_for_source(source) is not None
+    }
+    batches: list[TestBatch] = []
+
+    for source in project_files:
+        if not source.path.lower().endswith(".py"):
+            continue
+        module = _module_name_for_source(source)
+        if module is None:
+            continue
+        try:
+            tree = ast.parse(source.content, filename=source.path)
+        except SyntaxError:
+            continue
+
+        behaviours: list[str] = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not node.name.startswith("_"):
+                    behaviours.append(node.name)
+            elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                methods = [
+                    child.name for child in node.body
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and not child.name.startswith("_")
+                ]
+                behaviours.extend(
+                    f"{node.name}.{method}" for method in methods
+                )
+                if not methods:
+                    behaviours.append(node.name)
+
+        if not behaviours:
+            behaviours = ["public module behavior"]
+
+        dependencies = [source]
+        for imported_module in _local_imports(source):
+            dependency = modules.get(imported_module)
+            if dependency and dependency not in dependencies:
+                dependencies.append(dependency)
+
+        for behavior in behaviours:
+            suffix = _safe_test_name(f"{module}_{behavior}")
+            batches.append(TestBatch(
+                purpose=f"{module}.{behavior}",
+                test_path=f"tests/test_{suffix}.py",
+                source_files=dependencies,
+            ))
+
+    if not batches:
+        source = project_files[0]
+        batches.append(TestBatch(
+            purpose=f"{source.path} public behavior",
+            test_path="tests/test_application.py",
+            source_files=[source],
+        ))
+
+    return batches
+    return (
+        len(project_files) <= SMALL_TASK_MAX_SOURCE_FILES
+        and source_bytes <= SMALL_TASK_MAX_SOURCE_BYTES
+        and len(requirement) <= SMALL_TASK_MAX_REQUIREMENT_CHARS
+    )
+
+
+def _is_test_path(file_path: str) -> bool:
+    path = PurePosixPath(file_path.replace("\\", "/"))
+    name = path.name.lower()
+
+    return (
+        "tests" in {part.lower() for part in path.parts}
+        or name in {"test.py", "tests.py"}
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
+def read_project_files(
+    project_directory: str | Path,
+) -> list[GeneratedFile]:
+    root = Path(project_directory).resolve()
+
+    if not root.is_dir():
+        raise ValueError(f"Project directory does not exist: {root}")
+
+    files = []
+    total_size = 0
+
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+
+        if any(part in IGNORED_DIRECTORIES for part in relative.parts):
+            continue
+
+        if path.is_symlink() or not path.is_file():
+            continue
+
+        if _is_test_path(relative.as_posix()):
+            continue
+
+        if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            continue
+
+        content = path.read_text(encoding="utf-8")
+        total_size += len(content.encode("utf-8"))
+
+        if total_size > MAX_PROJECT_CONTENT:
+            raise ValueError("Project is too large for the testing agent.")
+
+        files.append(
+            GeneratedFile(
+                path=relative.as_posix(),
+                content=content,
+            )
+        )
+
+        if len(files) > MAX_PROJECT_FILES:
+            raise ValueError("Project contains too many source files.")
+
+    if not files:
+        raise ValueError("No readable application source files found.")
+
+    return files
+
+
+def validate_test_path(file_path: str) -> str:
+    safe = validate_file_path(file_path)
+    path = PurePosixPath(safe.replace("\\", "/"))
+
+    if (
+        len(path.parts) < 2
+        or path.parts[0] != "tests"
+        or path.suffix != ".py"
+        or not path.name.startswith("test_")
+    ):
+        raise ValueError(
+            f"Use tests/test_name.py for generated tests: {safe}"
+        )
+
+    return path.as_posix()
+
+
+def _module_name(source: GeneratedFile) -> str:
+    parts = list(
+        PurePosixPath(source.path.replace("\\", "/"))
+        .with_suffix("")
+        .parts
+    )
+
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+
+    if not parts or not all(part.isidentifier() for part in parts):
+        raise ValueError(f"Cannot import source path: {source.path}")
+
+    return ".".join(parts)
+
+
+def _parameters(node: ast.FunctionDef) -> list[str]:
+    return [
+        argument.arg
+        for argument in (
+            list(node.args.posonlyargs) + list(node.args.args)
+        )
+        if argument.arg not in {"self", "cls"}
+    ]
+
+
+def _trusted_expense_tests(
+    requirement: str,
+    project_files: list[GeneratedFile],
+) -> TestArtifact | None:
+    text = requirement.lower()
+
+    if not (
+        "expense" in text
+        and "json" in text
+        and "add" in text
+        and "list" in text
+        and ("delete" in text or "remove" in text)
+    ):
+        return None
+
+    for source in project_files:
+        if not source.path.endswith(".py"):
+            continue
+
+        tree = ast.parse(source.content, filename=source.path)
+
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+
+            methods = {
+                node.name: node
+                for node in cls.body
+                if isinstance(node, ast.FunctionDef)
+            }
+
+            required = {
+                "add_expense",
+                "list_expenses",
+                "delete_expense",
+                "load_expenses",
+                "save_expenses",
+            }
+
+            if not required.issubset(methods):
+                continue
+
+            init = methods.get("__init__")
+            init_args = _parameters(init) if init else []
+
+            path_names = {
+                "filename", "file", "path", "file_path",
+                "data_file", "storage_file", "json_file",
+            }
+
+            if not init_args:
+                constructor = f"{cls.name}()"
+            elif len(init_args) == 1 and init_args[0] in path_names:
+                constructor = f"{cls.name}(str(data_file))"
+            else:
+                continue
+
+            load_args = _parameters(methods["load_expenses"])
+            save_args = _parameters(methods["save_expenses"])
+
+            if len(load_args) > 1 or len(save_args) > 1:
+                continue
+
+            add_args = _parameters(methods["add_expense"])
+
+            if len(add_args) != 2:
+                continue
+
+            amount_names = {"amount", "cost", "price", "value"}
+            description_names = {"description", "name", "title"}
+
+            if (
+                add_args[0] in amount_names
+                and add_args[1] in description_names
+            ):
+                add_call = "tracker.add_expense(amount, description)"
+            elif (
+                add_args[1] in amount_names
+                and add_args[0] in description_names
+            ):
+                add_call = "tracker.add_expense(description, amount)"
+            else:
+                continue
+
+            delete_args = _parameters(methods["delete_expense"])
+
+            if len(delete_args) != 1:
+                continue
+
+            delete_name = delete_args[0].lower()
+
+            if "index" in delete_name:
+                delete_value = "0"
+            elif delete_name in description_names:
+                delete_value = "'Lunch'"
+            elif "id" in delete_name:
+                delete_value = "records[0]['id']"
+            else:
+                # Do not guess whether an unknown parameter is an ID or index.
+                continue
+
+            load_call = (
+                "tracker.load_expenses(str(data_file))"
+                if load_args
+                else "tracker.load_expenses()"
+            )
+            save_call = (
+                "tracker.save_expenses(str(data_file))"
+                if save_args
+                else "tracker.save_expenses()"
+            )
+
+            module = _module_name(source)
+
+            content = f'''import json
+import pytest
+
+from {module} import {cls.name}
+
+
+def _make_tracker(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    data_file = tmp_path / "expenses.json"
+    tracker = {constructor}
+    return tracker, data_file
+
+
+def _add(tracker, amount, description):
+    return {add_call}
+
+
+def _save(tracker, data_file):
+    {save_call}
+
+
+def _load(tracker, data_file):
+    {load_call}
+
+
+def _read_records(data_file):
+    data = json.loads(data_file.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        assert "expenses" in data, "Expected an expenses collection"
+        data = data["expenses"]
+    assert isinstance(data, list)
+    return data
+
+
+def _visible_records(tracker, capsys):
+    capsys.readouterr()
+    result = tracker.list_expenses()
+    output = capsys.readouterr().out
+    return repr(result) if result is not None else output
+
+
+def test_add_persists_json(tmp_path, monkeypatch):
+    tracker, data_file = _make_tracker(tmp_path, monkeypatch)
+    _add(tracker, 12.5, "Lunch")
+    _save(tracker, data_file)
+
+    records = _read_records(data_file)
+    assert len(records) == 1
+    assert records[0]["description"] == "Lunch"
+    assert records[0]["amount"] == pytest.approx(12.5)
+
+
+def test_list_expenses(tmp_path, monkeypatch, capsys):
+    tracker, _ = _make_tracker(tmp_path, monkeypatch)
+    _add(tracker, 12.5, "Lunch")
+    _add(tracker, 20, "Dinner")
+
+    visible = _visible_records(tracker, capsys)
+    assert "Lunch" in visible
+    assert "Dinner" in visible
+
+
+def test_delete_updates_json(tmp_path, monkeypatch):
+    tracker, data_file = _make_tracker(tmp_path, monkeypatch)
+    _add(tracker, 12.5, "Lunch")
+    _add(tracker, 20, "Dinner")
+    _save(tracker, data_file)
+
+    records = _read_records(data_file)
+    tracker.delete_expense({delete_value})
+    _save(tracker, data_file)
+
+    remaining = _read_records(data_file)
+    assert len(remaining) == 1
+    assert remaining[0]["description"] == "Dinner"
+    assert remaining[0]["amount"] == pytest.approx(20)
+
+
+@pytest.mark.parametrize("amount", [-1, -0.01, "invalid"])
+def test_invalid_amount_is_rejected(
+    tmp_path, monkeypatch, amount
+):
+    tracker, data_file = _make_tracker(tmp_path, monkeypatch)
+    _add(tracker, 12.5, "Lunch")
+    _save(tracker, data_file)
+    before = _read_records(data_file)
+
+    try:
+        _add(tracker, amount, "Invalid expense")
+    except (ValueError, TypeError):
+        pass
+
+    _save(tracker, data_file)
+    assert _read_records(data_file) == before
+
+
+def test_data_survives_reload(tmp_path, monkeypatch, capsys):
+    tracker, data_file = _make_tracker(tmp_path, monkeypatch)
+    _add(tracker, 12.5, "Lunch")
+    _save(tracker, data_file)
+
+    reloaded, _ = _make_tracker(tmp_path, monkeypatch)
+    _load(reloaded, data_file)
+    visible = _visible_records(reloaded, capsys)
+
+    assert "Lunch" in visible
+    assert "12.5" in visible
+'''
+
+            return TestArtifact(
+                files=[
+                    TestFile(
+                        path="tests/test_expense_tracker.py",
+                        content=content,
+                    ),
+                ],
+                test_cases=[
+                    "Add and save an expense.",
+                    "List stored expenses.",
+                    "Delete an expense and persist the change.",
+                    "Reject invalid and negative amounts without mutation.",
+                    "Reload previously saved expenses.",
+                ],
+            )
+
+    return None
+
+
+def _trusted_even_odd_tests(
+    requirement: str,
+    project_files: list[GeneratedFile],
+) -> TestArtifact | None:
+    text = requirement.lower()
+
+    if "even" not in text or "odd" not in text:
+        return None
+
+    cli = any(
+        marker in text
+        for marker in (
+            "command-line", "command line", "stdin",
+            "read an integer", "reads an integer",
+        )
+    )
+
+    for source in project_files:
+        if not source.path.endswith(".py"):
+            continue
+
+        tree = ast.parse(source.content, filename=source.path)
+        functions = {
+            node.name
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        module = _module_name(source)
+
+        if cli:
+            if "main" not in functions:
+                continue
+
+            content = f'''import pytest
+from {module} import main
+
+
+@pytest.mark.parametrize(
+    "number, expected",
+    [(0, "even"), (1, "odd"), (2, "even"),
+     (-1, "odd"), (-2, "even")]
+)
+def test_main(number, expected, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda prompt="": str(number),
+    )
+    main()
+    output = capsys.readouterr().out.lower()
+    assert expected in output
+'''
+        else:
+            if "is_even_or_odd" not in functions:
+                continue
+
+            content = f'''import pytest
+from {module} import is_even_or_odd
+
+
+@pytest.mark.parametrize(
+    "number, expected",
+    [(0, "even"), (1, "odd"), (2, "even"),
+     (-1, "odd"), (-2, "even")]
+)
+def test_parity(number, expected):
+    assert is_even_or_odd(number).lower() == expected
+'''
+
+        return TestArtifact(
+            files=[
+                TestFile(
+                    path="tests/test_even_or_odd.py",
+                    content=content,
+                ),
+            ],
+            test_cases=[
+                "Positive and negative parity",
+                "Zero is even",
+            ],
+        )
+
+    return None
+
+
+def _undefined_names(content: str) -> list[str]:
+    """
+    Static global-name check using Python's symbol table.
+    Fixture arguments are local variables, not missing globals.
+    """
+    table = symtable.symtable(content, "<generated-test>", "exec")
+
+    defined = {
+        symbol.get_name()
+        for symbol in table.get_symbols()
+        if (
+            symbol.is_assigned()
+            or symbol.is_imported()
+            or symbol.is_namespace()
+        )
+    }
+
+    allowed = (
+        set(dir(builtins))
+        | defined
+        | {"__name__", "__file__", "__package__", "__doc__"}
+    )
+
+    missing = set()
+
+    def visit(scope):
+        for symbol in scope.get_symbols():
+            if (
+                symbol.is_referenced()
+                and symbol.is_global()
+                and symbol.get_name() not in allowed
+            ):
+                missing.add(symbol.get_name())
+
+        for child in scope.get_children():
+            visit(child)
+
+    visit(table)
+    return sorted(missing)
+
+
+def _module_name_for_source(source: GeneratedFile) -> str | None:
+    path = PurePosixPath(source.path.replace("\\", "/"))
+    parts = list(path.with_suffix("").parts)
+
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+
+    if not parts or not all(part.isidentifier() for part in parts):
+        return None
+
+    return ".".join(parts)
+
+
+def _source_definitions(
+    project_files: list[GeneratedFile],
+    name: str,
+) -> list[str]:
+    """Return importable modules with one top-level definition of name."""
+    matches: list[str] = []
+
+    for source in project_files:
+        if not source.path.lower().endswith(".py"):
+            continue
+
+        module = _module_name_for_source(source)
+        if module is None:
+            continue
+
+        try:
+            tree = ast.parse(source.content, filename=source.path)
+        except SyntaxError:
+            continue
+
+        if any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+            for node in tree.body
+        ):
+            matches.append(module)
+
+    return matches
+
+
+def _source_exports(
+    project_files: list[GeneratedFile],
+) -> dict[str, set[str]]:
+    """Map known local modules to the top-level names they actually export."""
+    exports: dict[str, set[str]] = {}
+
+    for source in project_files:
+        if not source.path.lower().endswith(".py"):
+            continue
+
+        module = _module_name_for_source(source)
+        if module is None:
+            continue
+
+        try:
+            tree = ast.parse(source.content, filename=source.path)
+        except SyntaxError:
+            continue
+
+        names: set[str] = set()
+        for node in tree.body:
+            if isinstance(
+                node,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+            ):
+                names.add(node.name)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = (
+                    node.targets
+                    if isinstance(node, ast.Assign)
+                    else [node.target]
+                )
+                names.update(
+                    target.id
+                    for target in targets
+                    if isinstance(target, ast.Name)
+                )
+
+        exports[module] = names
+
+    return exports
+
+
+def _insert_imports(content: str, imports: list[str]) -> str:
+    if not imports:
+        return content
+
+    tree = ast.parse(content)
+    insertion_line = 0
+    body = list(tree.body)
+
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        insertion_line = body[0].end_lineno or 0
+        body = body[1:]
+
+    for node in body:
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            insertion_line = node.end_lineno or insertion_line
+            continue
+        break
+
+    lines = content.splitlines(keepends=True)
+    prefix = "".join(lines[:insertion_line])
+    suffix = "".join(lines[insertion_line:])
+    separator = "" if not prefix or prefix.endswith("\n") else "\n"
+    return prefix + separator + "\n".join(imports) + "\n" + suffix
+
+
+def repair_missing_test_imports(
+    artifact: TestArtifact,
+    project_files: list[GeneratedFile],
+) -> tuple[TestArtifact, list[str]]:
+    """Repair only missing, provably safe imports in rejected tests."""
+    repaired_files: list[TestFile] = []
+    feedback: list[str] = []
+    main_modules = _source_definitions(project_files, "main")
+
+    for test_file in artifact.files:
+        content = test_file.content
+        missing = set(_undefined_names(content))
+        imports: list[str] = []
+
+        if "io" in missing:
+            try:
+                tree = ast.parse(content, filename=test_file.path)
+            except SyntaxError:
+                tree = None
+
+            references_io_module = bool(
+                tree
+                and any(
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "io"
+                    for node in ast.walk(tree)
+                )
+            )
+
+            if references_io_module:
+                imports.append("import io")
+
+        if "main" in missing:
+            if len(main_modules) == 1:
+                imports.append(f"from {main_modules[0]} import main")
+            elif not main_modules:
+                feedback.append(
+                    f"{test_file.path}: cannot import main because no "
+                    "top-level main definition exists in application source."
+                )
+            else:
+                feedback.append(
+                    f"{test_file.path}: cannot import main because it is "
+                    "defined in multiple application modules: "
+                    + ", ".join(main_modules)
+                    + "."
+                )
+
+        repaired_files.append(
+            TestFile(
+                path=test_file.path,
+                content=_insert_imports(content, imports),
+            )
+        )
+
+    return (
+        TestArtifact(
+            files=repaired_files,
+            test_cases=list(artifact.test_cases),
+        ),
+        feedback,
+    )
+
+
+def _validate_artifact(
+    artifact: TestArtifact,
+    requirement: str,
+    project_files: list[GeneratedFile],
+    concise_contract: bool = False,
+) -> list[str]:
+    issues = []
+    seen = set()
+
+    if not artifact.files:
+        return ["Testing agent returned no tests."]
+
+    if concise_contract and len(artifact.files) != 1:
+        issues.append(
+            "Small-task contract requires exactly one test file."
+        )
+
+    source_exports = _source_exports(project_files)
+    local_roots = {
+        module.split(".", 1)[0]
+        for module in source_exports
+    }
+    safe_import_roots = set(getattr(sys, "stdlib_module_names", set())) | {"pytest"}
+
+    for file in artifact.files:
+        try:
+            path = validate_test_path(file.path)
+        except ValueError as error:
+            issues.append(str(error))
+            continue
+
+        if path.casefold() in seen:
+            issues.append(f"Duplicate test path: {path}")
+
+        seen.add(path.casefold())
+
+        if len(file.content.encode("utf-8")) > MAX_TEST_FILE_SIZE:
+            issues.append(f"{path}: test file is too large.")
+            continue
+
+        try:
+            tree = ast.parse(file.content, filename=path)
+            missing = _undefined_names(file.content)
+        except SyntaxError as error:
+            issues.append(f"{path}: {error}")
+            continue
+
+        for name in missing:
+            issues.append(
+                f"{path}: undefined name {name!r}; "
+                "import it or declare the required fixture argument."
+            )
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".", 1)[0]
+                    if root not in safe_import_roots | local_roots:
+                        issues.append(
+                            f"{path}: import {alias.name!r} is not an "
+                            "application module, pytest, or the standard library."
+                        )
+
+            if not isinstance(node, ast.ImportFrom):
+                continue
+
+            import_root = (node.module or "").split(".", 1)[0]
+            if node.level or (
+                import_root
+                and import_root not in safe_import_roots | local_roots
+            ):
+                issues.append(
+                    f"{path}: import {node.module!r} is not an application "
+                    "module, pytest, or the standard library."
+                )
+                continue
+
+            available = source_exports.get(node.module or "")
+            if available is None:
+                continue
+
+            for alias in node.names:
+                if alias.name != "*" and alias.name not in available:
+                    issues.append(
+                        f"{path}: imports {alias.name!r} from local module "
+                        f"{node.module!r}, but that name is not defined "
+                        "by the application source."
+                    )
+
+        tests = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef)
+            and node.name.startswith("test_")
+        ]
+
+        if not tests:
+            issues.append(f"{path}: no pytest test functions.")
+
+        declared_fixtures = {
+            node.name
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and any(
+                ast.unparse(
+                    decorator.func
+                    if isinstance(decorator, ast.Call)
+                    else decorator
+                ).endswith("fixture")
+                for decorator in node.decorator_list
+            )
+        }
+        builtin_fixtures = {
+            "cache", "capfd", "capfdbinary", "caplog", "capsys",
+            "capsysbinary", "doctest_namespace", "monkeypatch",
+            "pytestconfig", "record_property", "record_testsuite_property",
+            "recwarn", "tmp_path", "tmp_path_factory",
+        }
+        for test in tests:
+            for argument in _parameters(test):
+                if argument not in builtin_fixtures | declared_fixtures:
+                    issues.append(
+                        f"{path}: {test.name} requests unknown fixture "
+                        f"{argument!r}."
+                    )
+
+        if concise_contract and not 2 <= len(tests) <= 4:
+            issues.append(
+                f"{path}: small-task contract requires 2 to 4 "
+                "meaningful test cases."
+            )
+
+        if concise_contract:
+            bodies = [
+                ast.dump(
+                    ast.Module(body=test.body, type_ignores=[]),
+                    include_attributes=False,
+                )
+                for test in tests
+            ]
+            if len(bodies) != len(set(bodies)):
+                issues.append(
+                    f"{path}: duplicate test cases are not allowed "
+                    "for a small task."
+                )
+
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "unittest.mock"
+                and any(alias.name == "StringIO" for alias in node.names)
+            ):
+                issues.append(
+                    f"{path}: StringIO must be imported from io, "
+                    "not unittest.mock."
+                )
+
+            if not isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                continue
+
+            for decorator in node.decorator_list:
+                target = (
+                    decorator.func
+                    if isinstance(decorator, ast.Call)
+                    else decorator
+                )
+
+                name = ast.unparse(target)
+
+                if name == "patch" or "patch" in name.split("."):
+                    issues.append(
+                        f"{path}: do not use patch decorators. "
+                        "Use the monkeypatch fixture inside the test "
+                        "so mocks cannot replace application fixtures."
+                    )
+
+        if not any(
+            isinstance(node, ast.Assert)
+            for node in ast.walk(tree)
+        ):
+            issues.append(
+                f"{path}: tests must include functional assertions."
+            )
+
+    return list(dict.fromkeys(issues))
+
+
+def _record_batch_diagnostic(
+    diagnostics_directory: str | Path | None,
+    batch: TestBatch,
+    attempt: int,
+    request_events: list[dict[str, object]],
+    failure: str,
+    raw_response: str | None = None,
+) -> None:
+    """Keep failure evidence beside a saved run without exposing it in UI."""
+    if diagnostics_directory is None:
+        return
+
+    root = Path(diagnostics_directory).resolve()
+    diagnostic_root = root / ".forgeagent" / "test-generation"
+    diagnostic_root.mkdir(parents=True, exist_ok=True)
+    prefix = f"{_safe_test_name(batch.purpose)}-attempt-{attempt}"
+    (diagnostic_root / f"{prefix}.json").write_text(
+        json.dumps({
+            "batch_purpose": batch.purpose,
+            "test_path": batch.test_path,
+            "attempt": attempt,
+            "failure": failure,
+            "requests": request_events,
+        }, indent=2),
+        encoding="utf-8",
+    )
+    if raw_response is not None:
+        (diagnostic_root / f"{prefix}.raw.txt").write_text(
+            raw_response,
+            encoding="utf-8",
+        )
+
+
+def _record_request_metadata(
+    diagnostics_directory: str | Path | None,
+    metadata: dict[str, object],
+) -> None:
+    if diagnostics_directory is None:
+        return
+    root = Path(diagnostics_directory).resolve() / ".forgeagent" / "test-generation"
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / "requests.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(metadata, sort_keys=True) + "\n")
+
+
+def _build_prompt(
+    requirement: str,
+    batch: TestBatch,
+    previous_issues: list[str] | None = None,
+    case_count: int = 3,
+) -> str:
+    return f"""
+Write one complete pytest batch for the behavior `{batch.purpose}`.
+
+Requirement:
+{requirement}
+
+Relevant source (use its actual API and signatures):
+{json.dumps([asdict(file) for file in batch.source_files], separators=(",", ":"))}
+
+Rules: write exactly {case_count} distinct, meaningful cases for this one behavior; assert required outcomes; no mocks replacing the application, skip, xfail, smoke tests, or application edits. Use only declared/imported names and valid pytest fixtures.
+
+{("Fix only this feedback: " + "; ".join(previous_issues)) if previous_issues else ""}
+
+Return JSON only, exactly this schema:
+{{
+  "files": [{{"path": "{batch.test_path}", "content": "complete pytest source"}}]
+}}
+""".strip()
+
+
+def _parse_test_artifact(response: str) -> TestArtifact:
+    # Ollama JSON mode on smaller coder models occasionally emits source as
+    # an array of lines. Normalize that wire variation before the strict
+    # shared artifact parser validates the complete test artifact.
+    try:
+        candidate = json.loads(response)
+    except json.JSONDecodeError:
+        candidate = None
+    if isinstance(candidate, dict) and isinstance(candidate.get("files"), list):
+        changed = False
+        for record in candidate["files"]:
+            if (
+                isinstance(record, dict)
+                and isinstance(record.get("content"), list)
+                and all(isinstance(line, str) for line in record["content"])
+            ):
+                record["content"] = "\n".join(
+                    line.rstrip("\n") for line in record["content"]
+                )
+                changed = True
+        if changed:
+            response = json.dumps(candidate)
+
+    data, parsed_files = parse_artifact_response(response)
+
+    files = [
+        TestFile(
+            path=validate_test_path(file.path),
+            content=file.content,
+        )
+        for file in parsed_files
+    ]
+
+    cases = data.get("test_cases", [])
+
+    return TestArtifact(
+        files=files,
+        test_cases=(
+            [str(case) for case in cases]
+            if isinstance(cases, list)
+            else []
+        ),
+    )
+
+
+def generate_tests(
+    requirement: str,
+    project_files: list[GeneratedFile],
+    model_id: str,
+    request_observer: Callable[[dict[str, object]], None] | None = None,
+    diagnostics_directory: str | Path | None = None,
+) -> TestArtifact:
+    budget = TestGenerationBudget()
+    deadline = time.monotonic() + TEST_GENERATION_TIME_BUDGET_SECONDS
+    artifacts: list[TestFile] = []
+    cases: list[str] = []
+    failures: list[str] = []
+
+    for batch_index, batch in enumerate(_build_test_batches(project_files), 1):
+        previous_issues: list[str] = []
+        case_count = 3
+        batch_complete = False
+        batch_attempts = 0
+
+        while (
+            budget.used_requests < budget.maximum_requests
+            and batch_attempts < MAX_TEST_BATCH_ATTEMPTS
+        ):
+            remaining_seconds = math.floor(deadline - time.monotonic())
+            if remaining_seconds < 1:
+                failures.append(
+                    f"{batch.purpose}: shared test-generation deadline expired."
+                )
+                break
+
+            attempt = budget.consume()
+            batch_attempts += 1
+            request_events: list[dict[str, object]] = []
+            scope = f"{batch_index}/{len(_build_test_batches(project_files))}"
+
+            if request_observer is not None:
+                request_observer({
+                    "model_id": model_id,
+                    "test_generation_attempt": attempt,
+                    "batch_purpose": batch.purpose,
+                    "batch_progress": scope,
+                    "completion_reason": "batch_started",
+                    "elapsed_seconds": 0.0,
+                    "output_tokens": None,
+                })
+
+            def observe_request(event: dict[str, object]) -> None:
+                metadata = dict(event)
+                metadata.update({
+                    "test_generation_attempt": attempt,
+                    "batch_purpose": batch.purpose,
+                    "batch_progress": scope,
+                })
+                request_events.append(metadata)
+                _record_request_metadata(diagnostics_directory, metadata)
+                logger.info(
+                    "Test batch=%s model=%s logical_attempt=%s elapsed=%.2fs "
+                    "completion_reason=%s output_tokens=%s",
+                    batch.purpose, metadata.get("model_id"), attempt,
+                    float(metadata.get("elapsed_seconds", 0.0)),
+                    metadata.get("completion_reason"),
+                    metadata.get("output_tokens"),
+                )
+                if request_observer is not None:
+                    request_observer(metadata)
+
+            try:
+                response = generate_response(
+                    prompt=_build_prompt(
+                        requirement, batch, previous_issues, case_count,
+                    ),
+                    model_id=model_id,
+                    system_prompt=(
+                        "Return one complete source-aware pytest JSON artifact. "
+                        "No prose."
+                    ),
+                    response_format="json",
+                    max_tokens=TEST_BATCH_OUTPUT_TOKENS,
+                    context_size=8192,
+                    max_request_attempts=1,
+                    allow_truncation_retry=False,
+                    request_timeout_seconds=remaining_seconds,
+                    request_observer=observe_request,
+                )
+            except OllamaTruncatedResponseError as error:
+                raw_response = getattr(error, "raw_response", None)
+                failure = f"{batch.purpose}: {error}"
+                _record_batch_diagnostic(
+                    diagnostics_directory, batch, attempt, request_events,
+                    failure, raw_response,
+                )
+                # A shorter case list changes the next request's scope rather
+                # than repeating the same long response request.
+                previous_issues = [str(error), "Return only two cases."]
+                case_count = 2
+                continue
+            except Exception as error:
+                failure = f"{batch.purpose}: {error}"
+                _record_batch_diagnostic(
+                    diagnostics_directory, batch, attempt, request_events,
+                    failure,
+                )
+                failures.append(failure)
+                break
+
+            try:
+                artifact = _parse_test_artifact(response)
+                if [file.path for file in artifact.files] != [batch.test_path]:
+                    raise ValueError(
+                        f"Return exactly the requested file {batch.test_path}."
+                    )
+                issues = _validate_artifact(
+                    artifact, requirement, batch.source_files,
+                    concise_contract=True,
+                )
+                if issues:
+                    repaired, import_feedback = repair_missing_test_imports(
+                        artifact, batch.source_files,
+                    )
+                    if repaired != artifact:
+                        repaired_issues = _validate_artifact(
+                            repaired, requirement, batch.source_files,
+                            concise_contract=True,
+                        )
+                        if not repaired_issues:
+                            artifacts.extend(repaired.files)
+                            cases.extend(artifact.test_cases or [batch.purpose])
+                            batch_complete = True
+                            break
+                        issues = repaired_issues
+                    issues.extend(import_feedback)
+                    _record_batch_diagnostic(
+                        diagnostics_directory, batch, attempt, request_events,
+                        "; ".join(issues), response,
+                    )
+                    previous_issues = issues
+                    continue
+                artifacts.extend(artifact.files)
+                cases.extend(artifact.test_cases or [batch.purpose])
+                batch_complete = True
+                break
+            except (ValueError, KeyError, TypeError) as error:
+                _record_batch_diagnostic(
+                    diagnostics_directory, batch, attempt, request_events,
+                    str(error), response,
+                )
+                previous_issues = [str(error)]
+
+        if not batch_complete:
+            failures.append(
+                f"{batch.purpose}: no valid complete test batch was produced."
+            )
+            break
+
+    if artifacts and not failures:
+        return TestArtifact(files=artifacts, test_cases=cases)
+
+    raise ValueError(
+        "Test-generation budget exhausted after "
+        f"{budget.used_requests} model request(s). "
+        "Functional test generation failed. Application files remain "
+        "available, but verification has not succeeded:\n- "
+        + "\n- ".join(failures or ["No complete test batch was produced."])
+    )
+
+
+def save_tests(
+    artifact: TestArtifact,
+    project_directory: str | Path,
+) -> None:
+    root = Path(project_directory).resolve()
+
+    if not root.is_dir():
+        raise ValueError(f"Project directory does not exist: {root}")
+
+    if not artifact.files:
+        raise ValueError("Cannot save an empty test artifact.")
+
+    prepared = []
+    seen = set()
+
+    # Validate everything before writing anything.
+    for file in artifact.files:
+        safe_path = validate_test_path(file.path)
+
+        if safe_path.casefold() in seen:
+            raise ValueError(f"Duplicate test path: {safe_path}")
+
+        seen.add(safe_path.casefold())
+
+        target = root.joinpath(
+            *PurePosixPath(safe_path).parts
+        ).resolve()
+
+        try:
+            target.relative_to(root)
+        except ValueError as error:
+            raise ValueError(
+                f"Test escaped project directory: {safe_path}"
+            ) from error
+
+        if target.is_dir():
+            raise ValueError(f"Test path is a directory: {safe_path}")
+
+        if len(file.content.encode("utf-8")) > MAX_TEST_FILE_SIZE:
+            raise ValueError(f"Test file too large: {safe_path}")
+
+        compile(file.content, safe_path, "exec")
+        prepared.append((target, file.content))
+
+    for target, content in prepared:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+
+================ FILE: agents\artifact_parser.py ================
+from __future__ import annotations
+
+import html
+import json
+import re
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Any, Collection
+
+
+DEFAULT_ALLOWED_EXTENSIONS = {
+    ".py",
+    ".json",
+    ".md",
+    ".txt",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".html",
+    ".css",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+}
+
+DEFAULT_MAX_FILES = 20
+DEFAULT_MAX_FILE_SIZE = 100_000
+
+
+class ArtifactParseError(ValueError):
+    """
+    Raised when a model response cannot be
+    converted into a safe generated artifact.
+    """
+
+
+@dataclass(frozen=True)
+class ParsedFile:
+    path: str
+    content: str
+
+
+@dataclass(frozen=True)
+class ParsedArtifact:
+    files: tuple[ParsedFile, ...]
+    notes: tuple[str, ...]
+    protocol: str
+
+
+def validate_artifact_path(
+    file_path: str,
+    allowed_extensions: (
+        Collection[str] | None
+    ) = None,
+) -> str:
+    if not isinstance(
+        file_path,
+        str,
+    ):
+        raise ArtifactParseError(
+            "Generated file path must "
+            "be a string."
+        )
+
+    cleaned_path = (
+        file_path
+        .strip()
+        .replace(
+            "\\",
+            "/",
+        )
+    )
+
+    if not cleaned_path:
+        raise ArtifactParseError(
+            "Generated file path "
+            "cannot be empty."
+        )
+
+    normalized = PurePosixPath(
+        cleaned_path
+    )
+
+    if normalized.is_absolute():
+        raise ArtifactParseError(
+            "Unsafe generated path: "
+            "absolute paths are not "
+            f"permitted: {file_path}"
+        )
+
+    if ".." in normalized.parts:
+        raise ArtifactParseError(
+            "Unsafe generated path: "
+            "parent-directory access "
+            "is not permitted: "
+            f"{file_path}"
+        )
+
+    if any(
+        ":" in part
+        for part in normalized.parts
+    ):
+        raise ArtifactParseError(
+            "Unsafe generated path: "
+            "drive-qualified paths are "
+            f"not permitted: {file_path}"
+        )
+
+    if normalized.name in {
+        "",
+        ".",
+        "..",
+    }:
+        raise ArtifactParseError(
+            "Invalid generated file path: "
+            f"{file_path}"
+        )
+
+    if (
+        normalized
+        .name
+        .lower()
+        == ".env"
+    ):
+        raise ArtifactParseError(
+            "Generating a real .env "
+            "file is not permitted."
+        )
+
+    extensions = {
+        extension.lower()
+        for extension in (
+            allowed_extensions
+            or DEFAULT_ALLOWED_EXTENSIONS
+        )
+    }
+
+    extension = (
+        normalized
+        .suffix
+        .lower()
+    )
+
+    if extension not in extensions:
+        raise ArtifactParseError(
+            "Unsupported generated file "
+            f"extension '{extension}' "
+            f"for file: {file_path}"
+        )
+
+    return normalized.as_posix()
+
+
+def _remove_outer_code_fence(
+    content: str,
+) -> str:
+    stripped = content.strip()
+
+    fenced_match = re.fullmatch(
+        r"```[a-zA-Z0-9_+\-.]*\s*\n"
+        r"(?P<content>[\s\S]*?)"
+        r"\n?```",
+        stripped,
+    )
+
+    if fenced_match:
+        return (
+            fenced_match
+            .group("content")
+            .strip("\n")
+        )
+
+    return content
+
+
+def _remove_leading_language_label(
+    content: str,
+) -> str:
+    lines = content.splitlines()
+
+    if len(lines) < 2:
+        return content
+
+    first_line = (
+        lines[0]
+        .strip()
+        .lower()
+    )
+
+    language_labels = {
+        "python",
+        "py",
+        "javascript",
+        "js",
+        "typescript",
+        "ts",
+        "tsx",
+        "jsx",
+        "json",
+        "html",
+        "css",
+        "yaml",
+        "yml",
+        "toml",
+        "text",
+        "txt",
+        "markdown",
+        "md",
+    }
+
+    if first_line in language_labels:
+        return "\n".join(
+            lines[1:]
+        )
+
+    return content
+
+
+def _decode_double_escaped_newlines(
+    content: str,
+) -> str:
+    """
+    Repair model responses containing literal
+    escaped newlines instead of line breaks.
+
+    This is performed only when the content
+    contains no real newline characters.
+    """
+    if (
+        "\n" in content
+        or "\r" in content
+    ):
+        return content
+
+    if "\\n" not in content:
+        return content
+
+    return (
+        content
+        .replace(
+            "\\r\\n",
+            "\n",
+        )
+        .replace(
+            "\\n",
+            "\n",
+        )
+        .replace(
+            "\\t",
+            "\t",
+        )
+        .replace(
+            "\\r",
+            "\n",
+        )
+    )
+
+
+def _normalize_content(
+    content: object,
+) -> str:
+    if content is None:
+        return ""
+
+    normalized = str(
+        content
+    )
+
+    normalized = html.unescape(
+        normalized
+    )
+
+    normalized = normalized.replace(
+        "\ufeff",
+        "",
+    )
+
+    normalized = (
+        normalized
+        .replace(
+            "\r\n",
+            "\n",
+        )
+        .replace(
+            "\r",
+            "\n",
+        )
+    )
+
+    normalized = (
+        _remove_outer_code_fence(
+            normalized
+        )
+    )
+
+    normalized = (
+        _remove_leading_language_label(
+            normalized
+        )
+    )
+
+    normalized = (
+        _decode_double_escaped_newlines(
+            normalized
+        )
+    )
+
+    return normalized.strip(
+        "\n"
+    )
+
+
+def _strip_response_fence(
+    response: str,
+) -> str:
+    stripped = response.strip()
+
+    match = re.fullmatch(
+        r"```(?:json)?\s*\n"
+        r"(?P<content>[\s\S]*?)"
+        r"\n?```",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+
+    if match:
+        return (
+            match
+            .group("content")
+            .strip()
+        )
+
+    return stripped
+
+
+def _find_json_object(
+    response: str,
+) -> dict[str, Any] | None:
+    cleaned = (
+        _strip_response_fence(
+            response
+        )
+    )
+
+    try:
+        parsed = json.loads(
+            cleaned
+        )
+
+        if isinstance(
+            parsed,
+            dict,
+        ):
+            return parsed
+
+    except json.JSONDecodeError:
+        pass
+
+    decoder = (
+        json.JSONDecoder()
+    )
+
+    for index, character in enumerate(
+        cleaned
+    ):
+        if character != "{":
+            continue
+
+        try:
+            parsed, _ = (
+                decoder.raw_decode(
+                    cleaned[index:]
+                )
+            )
+
+        except json.JSONDecodeError:
+            continue
+
+        if isinstance(
+            parsed,
+            dict,
+        ):
+            return parsed
+
+    return None
+
+
+def _parse_json_protocol(
+    data: dict[str, Any],
+    *,
+    max_files: int,
+    max_file_size: int,
+    allowed_extensions: Collection[str],
+) -> ParsedArtifact:
+    raw_files = data.get(
+        "files"
+    )
+
+    if not isinstance(
+        raw_files,
+        list,
+    ):
+        raise ArtifactParseError(
+            "The model artifact does not "
+            "contain a valid files list."
+        )
+
+    if not raw_files:
+        raise ArtifactParseError(
+            "The coding agent returned "
+            "no project files."
+        )
+
+    if len(raw_files) > max_files:
+        raise ArtifactParseError(
+            "The coding agent returned "
+            f"more than {max_files} files."
+        )
+
+    parsed_files: list[
+        ParsedFile
+    ] = []
+
+    seen_paths: set[str] = set()
+
+    for raw_file in raw_files:
+        if not isinstance(
+            raw_file,
+            dict,
+        ):
+            raise ArtifactParseError(
+                "Each generated file must "
+                "be a JSON object."
+            )
+
+        if "path" not in raw_file:
+            raise ArtifactParseError(
+                "A generated file is "
+                "missing its path."
+            )
+
+        if "content" not in raw_file:
+            raise ArtifactParseError(
+                "A generated file is "
+                "missing its content."
+            )
+
+        if not isinstance(raw_file["path"], str):
+            raise ArtifactParseError(
+                "Generated file path must be a string."
+            )
+
+        if not isinstance(raw_file["content"], str):
+            raise ArtifactParseError(
+                "Generated file content must be a string."
+            )
+
+        safe_path = validate_artifact_path(
+            raw_file["path"],
+            allowed_extensions,
+        )
+
+        if safe_path in seen_paths:
+            raise ArtifactParseError(
+                "Duplicate generated file: "
+                f"{safe_path}"
+            )
+
+        content = _normalize_content(
+            raw_file["content"]
+        )
+
+        if not content.strip():
+            raise ArtifactParseError(
+                "Generated file content "
+                "cannot be empty: "
+                f"{safe_path}"
+            )
+
+        content_size = len(
+            content.encode(
+                "utf-8"
+            )
+        )
+
+        if (
+            content_size
+            > max_file_size
+        ):
+            raise ArtifactParseError(
+                "Generated file is too "
+                f"large: {safe_path}"
+            )
+
+        seen_paths.add(
+            safe_path
+        )
+
+        parsed_files.append(
+            ParsedFile(
+                path=safe_path,
+                content=content,
+            )
+        )
+
+    raw_notes = data.get(
+        "notes",
+        [],
+    )
+
+    if isinstance(
+        raw_notes,
+        list,
+    ):
+        notes = tuple(
+            str(note).strip()
+            for note in raw_notes
+            if str(note).strip()
+        )
+
+    elif raw_notes is None:
+        notes = ()
+
+    else:
+        note = str(
+            raw_notes
+        ).strip()
+
+        notes = (
+            (note,)
+            if note
+            else ()
+        )
+
+    return ParsedArtifact(
+        files=tuple(
+            parsed_files
+        ),
+        notes=notes,
+        protocol="json",
+    )
+
+
+def _parse_marker_protocol(
+    response: str,
+    *,
+    max_files: int,
+    max_file_size: int,
+    allowed_extensions: Collection[str],
+) -> ParsedArtifact:
+    """
+    Parse the fallback protocol:
+
+    FILE: relative/path.py
+    complete file content
+    END_FILE
+    """
+    marker_pattern = re.compile(
+        r"(?im)^[ \t]*FILE[ \t]*:"
+        r"[ \t]*(?P<path>[^\r\n]+)"
+        r"[ \t]*\r?\n"
+        r"(?P<content>[\s\S]*?)"
+        r"(?=^[ \t]*END_FILE[ \t]*$)",
+    )
+
+    matches = list(
+        marker_pattern.finditer(
+            response
+        )
+    )
+
+    if not matches:
+        raise ArtifactParseError(
+            "The model response was neither "
+            "valid artifact JSON nor a valid "
+            "FILE/END_FILE response."
+        )
+
+    if len(matches) > max_files:
+        raise ArtifactParseError(
+            "The coding agent returned "
+            f"more than {max_files} files."
+        )
+
+    parsed_files: list[
+        ParsedFile
+    ] = []
+
+    seen_paths: set[str] = set()
+
+    for match in matches:
+        raw_path = (
+            match
+            .group("path")
+            .strip()
+            .strip("`")
+        )
+
+        safe_path = (
+            validate_artifact_path(
+                raw_path,
+                allowed_extensions,
+            )
+        )
+
+        if safe_path in seen_paths:
+            raise ArtifactParseError(
+                "Duplicate generated file: "
+                f"{safe_path}"
+            )
+
+        content = _normalize_content(
+            match.group(
+                "content"
+            )
+        )
+
+        if not content.strip():
+            raise ArtifactParseError(
+                "Generated file content "
+                "cannot be empty: "
+                f"{safe_path}"
+            )
+
+        content_size = len(
+            content.encode(
+                "utf-8"
+            )
+        )
+
+        if (
+            content_size
+            > max_file_size
+        ):
+            raise ArtifactParseError(
+                "Generated file is too "
+                f"large: {safe_path}"
+            )
+
+        seen_paths.add(
+            safe_path
+        )
+
+        parsed_files.append(
+            ParsedFile(
+                path=safe_path,
+                content=content,
+            )
+        )
+
+    return ParsedArtifact(
+        files=tuple(
+            parsed_files
+        ),
+        notes=(
+            "Parsed using the fallback "
+            "FILE/END_FILE protocol.",
+        ),
+        protocol="marker",
+    )
+
+
+def parse_model_artifact(
+    response: str,
+    *,
+    max_files: int = (
+        DEFAULT_MAX_FILES
+    ),
+    max_file_size: int = (
+        DEFAULT_MAX_FILE_SIZE
+    ),
+    allowed_extensions: (
+        Collection[str] | None
+    ) = None,
+) -> ParsedArtifact:
+    """
+    Convert a model response into a normalized
+    and path-safe artifact.
+
+    All agents use the same complete JSON protocol.  A response that
+    cannot be decoded as a complete JSON artifact is rejected rather
+    than guessing at partial marker fragments.
+    """
+    if not isinstance(
+        response,
+        str,
+    ):
+        raise ArtifactParseError(
+            "Model response must "
+            "be a string."
+        )
+
+    if not response.strip():
+        raise ArtifactParseError(
+            "Model response cannot "
+            "be empty."
+        )
+
+    if max_files < 1:
+        raise ValueError(
+            "max_files must be "
+            "at least 1."
+        )
+
+    if max_file_size < 1:
+        raise ValueError(
+            "max_file_size must "
+            "be at least 1."
+        )
+
+    extensions = {
+        extension.lower()
+        for extension in (
+            allowed_extensions
+            or DEFAULT_ALLOWED_EXTENSIONS
+        )
+    }
+
+    data = _find_json_object(
+        response
+    )
+
+    if data is None:
+        raise ArtifactParseError(
+            "The model response was not a complete JSON artifact."
+        )
+
+    return _parse_json_protocol(
+        data,
+        max_files=max_files,
+        max_file_size=max_file_size,
+        allowed_extensions=extensions,
+    )
+
+
+def parse_artifact_response(
+    response: str,
+    *,
+    max_files: int = (
+        DEFAULT_MAX_FILES
+    ),
+    max_file_size: int = (
+        DEFAULT_MAX_FILE_SIZE
+    ),
+    allowed_extensions: (
+        Collection[str] | None
+    ) = None,
+) -> tuple[
+    dict[str, Any],
+    list[ParsedFile],
+]:
+    """
+    Backward-compatible adapter for agents
+    that expect:
+
+        data, files = parse_artifact_response(...)
+
+    New code can use parse_model_artifact().
+    """
+    parsed = parse_model_artifact(
+        response,
+        max_files=max_files,
+        max_file_size=(
+            max_file_size
+        ),
+        allowed_extensions=(
+            allowed_extensions
+        ),
+    )
+
+    parsed_files = list(
+        parsed.files
+    )
+
+    data: dict[str, Any] = {
+        "files": [
+            {
+                "path": file.path,
+                "content": file.content,
+            }
+            for file in parsed_files
+        ],
+        "notes": list(
+            parsed.notes
+        ),
+        "protocol": (
+            parsed.protocol
+        ),
+    }
+
+    return data, parsed_files
+
+
+================ FILE: ollama_client.py ================
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any, Callable
+
+import requests
+
+from config import OLLAMA_BASE_URL, OLLAMA_MODEL
+
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a coding assistant. "
+    "Return correct, concise and executable code."
+)
+
+RETRYABLE_STATUS_CODES = {
+    429,
+    500,
+    502,
+    503,
+    504,
+}
+
+# Maximum HTTP requests for one generate_response call.
+# Includes transport retries and truncation recovery.
+MAX_REQUEST_ATTEMPTS = 3
+
+CONNECT_TIMEOUT_SECONDS = 10
+REQUEST_TIMEOUT_SECONDS = 600
+
+DEFAULT_OUTPUT_TOKENS = 4096
+FAST_OUTPUT_TOKENS = 2048
+
+DEFAULT_CONTEXT_SIZE = 8192
+
+MAX_OUTPUT_TOKENS = 8192
+MAX_CONTEXT_SIZE = 16384
+
+
+class OllamaResponseError(RuntimeError):
+    """The server returned an unusable response."""
+
+
+class OllamaTruncatedResponseError(OllamaResponseError):
+    """Generation stopped before a complete response was available."""
+
+    def __init__(
+        self,
+        message: str,
+        raw_response: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.raw_response = raw_response
+
+
+def _base_url() -> str:
+    return OLLAMA_BASE_URL.rstrip("/")
+
+
+def _canonical_model_name(model_id: str) -> str:
+    normalized = model_id.strip()
+
+    if ":" not in normalized.rsplit("/", 1)[-1]:
+        return f"{normalized}:latest"
+
+    return normalized
+
+
+def _positive_integer(
+    value: int | None,
+    default: int,
+    name: str,
+) -> int:
+    if value is None:
+        return default
+
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value <= 0
+    ):
+        raise ValueError(
+            f"{name} must be a positive integer."
+        )
+
+    return value
+
+
+def list_installed_models() -> list[str]:
+    url = f"{_base_url()}/api/tags"
+
+    try:
+        response = requests.get(
+            url,
+            timeout=(
+                CONNECT_TIMEOUT_SECONDS,
+                15,
+            ),
+        )
+        response.raise_for_status()
+
+    except requests.Timeout as error:
+        raise RuntimeError(
+            "Ollama did not respond to the model-list request."
+        ) from error
+
+    except requests.ConnectionError as error:
+        raise RuntimeError(
+            "Cannot connect to Ollama. "
+            "Ensure Ollama is running."
+        ) from error
+
+    except requests.RequestException as error:
+        raise RuntimeError(
+            f"Could not read installed Ollama models: {error}"
+        ) from error
+
+    try:
+        data = response.json()
+    except ValueError as error:
+        raise OllamaResponseError(
+            "Ollama returned invalid JSON for the model list."
+        ) from error
+
+    if not isinstance(data, dict):
+        raise OllamaResponseError(
+            "Ollama returned an invalid model-list response."
+        )
+
+    raw_models = data.get("models", [])
+
+    if not isinstance(raw_models, list):
+        raise OllamaResponseError(
+            "Ollama model-list response contains an invalid models field."
+        )
+
+    installed: list[str] = []
+
+    for raw_model in raw_models:
+        if not isinstance(raw_model, dict):
+            continue
+
+        model_name = (
+            raw_model.get("name")
+            or raw_model.get("model")
+        )
+
+        if (
+            isinstance(model_name, str)
+            and model_name.strip()
+            and model_name not in installed
+        ):
+            installed.append(model_name)
+
+    return installed
+
+
+def is_model_installed(
+    model_id: str,
+    installed_models: list[str] | None = None,
+) -> bool:
+    available = (
+        installed_models
+        if installed_models is not None
+        else list_installed_models()
+    )
+
+    normalized = _canonical_model_name(model_id)
+
+    return normalized in {
+        _canonical_model_name(name)
+        for name in available
+    }
+
+
+def validate_installed_models(
+    model_ids: list[str] | tuple[str, ...],
+) -> list[str]:
+    installed = list_installed_models()
+
+    missing = [
+        model_id
+        for model_id in model_ids
+        if not is_model_installed(
+            model_id,
+            installed,
+        )
+    ]
+
+    if missing:
+        raise ValueError(
+            "The following Ollama models are not installed: "
+            + ", ".join(missing)
+        )
+
+    return installed
+
+
+def _error_detail(
+    response: requests.Response,
+) -> str:
+    try:
+        body = response.json()
+
+        if isinstance(body, dict):
+            error = body.get("error")
+
+            if error:
+                return str(error)[:1000]
+
+    except ValueError:
+        pass
+
+    return (
+        response.text.strip()[:1000]
+        or response.reason
+        or "No error details provided."
+    )
+
+
+def generate_response(
+    prompt: str,
+    model_id: str | None = None,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    response_format: str | dict[str, Any] | None = None,
+    max_tokens: int | None = None,
+    context_size: int | None = None,
+    keep_alive: str = "10m",
+    fast_mode: bool = False,
+    max_request_attempts: int | None = None,
+    allow_truncation_retry: bool = True,
+    request_timeout_seconds: int | None = None,
+    request_observer: Callable[[dict[str, object]], None] | None = None,
+) -> str:
+    """
+    Generate one complete response.
+
+    - Preserves the existing public function signature.
+    - Never returns an explicitly truncated response.
+    - Allows one larger regeneration after truncation.
+    - Does not concatenate partial JSON or partial source files.
+    - Retries transient HTTP failures within a bounded request budget.
+    - Does not automatically retry read timeouts.
+
+    ``max_request_attempts``, ``allow_truncation_retry``, and
+    ``request_timeout_seconds`` let a caller impose a stricter budget for a
+    stage that already owns its own retry policy. They default to the
+    established client behavior.
+    """
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Prompt cannot be empty.")
+
+    selected_model = (
+        model_id or OLLAMA_MODEL
+    ).strip()
+
+    if not selected_model:
+        raise ValueError("A model ID is required.")
+
+    effective_tokens = _positive_integer(
+        max_tokens,
+        FAST_OUTPUT_TOKENS if fast_mode else DEFAULT_OUTPUT_TOKENS,
+        "max_tokens",
+    )
+
+    effective_context = _positive_integer(
+        context_size,
+        DEFAULT_CONTEXT_SIZE,
+        "context_size",
+    )
+
+    if effective_tokens > MAX_OUTPUT_TOKENS:
+        raise ValueError(
+            f"max_tokens cannot exceed {MAX_OUTPUT_TOKENS} "
+            "with this local configuration."
+        )
+
+    if effective_context > MAX_CONTEXT_SIZE:
+        raise ValueError(
+            f"context_size cannot exceed {MAX_CONTEXT_SIZE} "
+            "with this local configuration."
+        )
+
+    if effective_tokens >= effective_context:
+        raise ValueError(
+            "context_size must be larger than max_tokens "
+            "to leave room for the prompt."
+        )
+
+    effective_attempt_limit = _positive_integer(
+        max_request_attempts,
+        MAX_REQUEST_ATTEMPTS,
+        "max_request_attempts",
+    )
+
+    if effective_attempt_limit > MAX_REQUEST_ATTEMPTS:
+        raise ValueError(
+            "max_request_attempts cannot exceed "
+            f"{MAX_REQUEST_ATTEMPTS}."
+        )
+
+    effective_request_timeout = _positive_integer(
+        request_timeout_seconds,
+        REQUEST_TIMEOUT_SECONDS,
+        "request_timeout_seconds",
+    )
+
+    if effective_request_timeout > REQUEST_TIMEOUT_SECONDS:
+        raise ValueError(
+            "request_timeout_seconds cannot exceed "
+            f"{REQUEST_TIMEOUT_SECONDS}."
+        )
+
+    def report_request(
+        request_attempt: int,
+        started: float,
+        completion_reason: str,
+        output_tokens: int | None = None,
+    ) -> None:
+        """Record request metadata only; never include prompt content."""
+        elapsed_seconds = round(time.perf_counter() - started, 2)
+        event: dict[str, object] = {
+            "model_id": selected_model,
+            "request_attempt": request_attempt,
+            "elapsed_seconds": elapsed_seconds,
+            "completion_reason": completion_reason,
+            "output_tokens": output_tokens,
+        }
+        logger.info(
+            "Ollama request model=%s attempt=%s elapsed=%.2fs "
+            "completion_reason=%s output_tokens=%s",
+            selected_model,
+            request_attempt,
+            elapsed_seconds,
+            completion_reason,
+            output_tokens,
+        )
+
+        if request_observer is not None:
+            try:
+                request_observer(event)
+            except Exception:
+                # Observability must not change a generation result.
+                logger.exception("Ollama request observer failed.")
+
+    url = f"{_base_url()}/api/chat"
+
+    payload: dict[str, Any] = {
+        "model": selected_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": system_prompt,
+            },
+            {
+                "role": "user",
+                "content": prompt,
+            },
+        ],
+        "stream": False,
+        "keep_alive": keep_alive,
+        "options": {
+            "temperature": 0,
+            "num_predict": effective_tokens,
+            "num_ctx": effective_context,
+        },
+    }
+
+    if response_format is not None:
+        payload["format"] = response_format
+
+    truncation_retry_used = False
+
+    for attempt in range(1, effective_attempt_limit + 1):
+        started = time.perf_counter()
+
+        try:
+            response = requests.post(
+                url,
+                json=payload,
+                timeout=(
+                    CONNECT_TIMEOUT_SECONDS,
+                    effective_request_timeout,
+                ),
+            )
+
+        except requests.Timeout as error:
+            report_request(attempt, started, "read_timeout")
+            # A timeout does not prove the server stopped generating.
+            # Avoid submitting another expensive request automatically.
+            raise RuntimeError(
+                f"Model {selected_model} timed out. "
+                "The client will not automatically submit a duplicate "
+                "generation request. Check the Ollama terminal."
+            ) from error
+
+        except requests.ConnectionError as error:
+            report_request(attempt, started, "connection_error")
+            raise RuntimeError(
+                "Cannot connect to Ollama, or the connection was lost. "
+                "Ensure Ollama is running and check its terminal."
+            ) from error
+
+        except requests.RequestException as error:
+            report_request(attempt, started, "request_error")
+            raise RuntimeError(
+                f"Ollama request failed: {error}"
+            ) from error
+
+        if response.status_code in RETRYABLE_STATUS_CODES:
+            detail = _error_detail(response)
+            completion_reason = f"http_{response.status_code}"
+            report_request(attempt, started, completion_reason)
+
+            if attempt < effective_attempt_limit:
+                logger.warning(
+                    "Ollama HTTP %s for %s; retry %s/%s.",
+                    response.status_code,
+                    selected_model,
+                    attempt,
+                    effective_attempt_limit,
+                )
+
+                time.sleep(min(attempt * 2, 5))
+                continue
+
+            raise RuntimeError(
+                f"Ollama HTTP {response.status_code} after "
+                f"{attempt} requests: {detail}"
+            )
+
+        if not response.ok:
+            report_request(
+                attempt,
+                started,
+                f"http_{response.status_code}",
+            )
+            raise RuntimeError(
+                f"Ollama HTTP {response.status_code}: "
+                f"{_error_detail(response)}"
+            )
+
+        try:
+            data = response.json()
+        except ValueError as error:
+            report_request(attempt, started, "invalid_http_json")
+            raise OllamaResponseError(
+                "Ollama returned an invalid HTTP JSON response."
+            ) from error
+
+        if not isinstance(data, dict):
+            report_request(attempt, started, "invalid_response")
+            raise OllamaResponseError(
+                "Ollama returned an invalid response object."
+            )
+
+        if data.get("error"):
+            report_request(attempt, started, "model_error")
+            raise OllamaResponseError(
+                f"Ollama error: {data['error']}"
+            )
+
+        message = data.get("message")
+
+        if not isinstance(message, dict):
+            report_request(attempt, started, "missing_message")
+            raise OllamaResponseError(
+                f"Model {selected_model} returned no message object."
+            )
+
+        content = message.get("content")
+
+        if not isinstance(content, str):
+            report_request(attempt, started, "non_text_content")
+            raise OllamaResponseError(
+                f"Model {selected_model} returned non-text content."
+            )
+
+        reason = str(
+            data.get("done_reason") or ""
+        ).strip().lower()
+
+        generated_tokens = data.get("eval_count")
+        prompt_tokens = data.get("prompt_eval_count")
+
+        explicitly_truncated = reason in {
+            "length",
+            "max_tokens",
+            "max_length",
+        }
+
+        # Conservative fallback for responses without a finish reason.
+        likely_limit_reached = (
+            not reason
+            and isinstance(generated_tokens, int)
+            and generated_tokens >= effective_tokens
+        )
+
+        truncated = (
+            explicitly_truncated
+            or likely_limit_reached
+        )
+
+        output_tokens = (
+            generated_tokens
+            if isinstance(generated_tokens, int)
+            else None
+        )
+        report_request(
+            attempt,
+            started,
+            "truncated" if truncated else (reason or "completed"),
+            output_tokens,
+        )
+
+        if truncated:
+            new_tokens = min(
+                effective_tokens * 2,
+                MAX_OUTPUT_TOKENS,
+            )
+
+            can_retry = (
+                allow_truncation_retry
+                and not truncation_retry_used
+                and attempt < effective_attempt_limit
+                and new_tokens > effective_tokens
+            )
+
+            if not can_retry:
+                raise OllamaTruncatedResponseError(
+                    f"Model {selected_model} reached its output limit "
+                    f"({effective_tokens} tokens). Partial code was "
+                    "rejected. Request a smaller implementation or "
+                    "generate the project in separate stages.",
+                    raw_response=content,
+                )
+
+            # Use observed prompt tokens when available.
+            prompt_allowance = (
+                prompt_tokens
+                if isinstance(prompt_tokens, int)
+                and prompt_tokens > 0
+                else effective_context - effective_tokens
+            )
+
+            required_context = (
+                prompt_allowance + new_tokens + 512
+            )
+
+            if required_context > MAX_CONTEXT_SIZE:
+                raise OllamaTruncatedResponseError(
+                    "The prompt and expanded output budget exceed "
+                    "the configured context limit. Partial code was "
+                    "rejected. Split generation into smaller stages."
+                )
+
+            new_context = max(
+                effective_context,
+                required_context,
+            )
+
+            logger.warning(
+                "%s reached its output limit. Regenerating the "
+                "complete response once with %s output tokens "
+                "and context size %s.",
+                selected_model,
+                new_tokens,
+                new_context,
+            )
+
+            effective_tokens = new_tokens
+            effective_context = new_context
+
+            payload["options"]["num_predict"] = effective_tokens
+            payload["options"]["num_ctx"] = effective_context
+
+            truncation_retry_used = True
+            continue
+
+        if data.get("done") is False:
+            raise OllamaResponseError(
+                "Ollama returned an unfinished non-streaming response. "
+                "Partial output was rejected."
+            )
+
+        if not content.strip():
+            raise OllamaResponseError(
+                f"Model {selected_model} returned an empty response."
+            )
+
+        return content
+
+    raise RuntimeError(
+        f"Ollama model {selected_model} exhausted its request budget."
+    )
+
+

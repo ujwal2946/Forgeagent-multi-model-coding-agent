@@ -1,0 +1,6744 @@
+
+============================================================
+FILE: frontend\src\App.tsx
+============================================================
+
+import {
+  useEffect,
+  useState,
+} from "react";
+
+import Editor from "@monaco-editor/react";
+
+import {
+  Activity,
+  ArrowLeft,
+  Beaker,
+  Bot,
+  CheckCircle2,
+  ChevronRight,
+  CircleAlert,
+  Code2,
+  Download,
+  FileCode2,
+  FlaskConical,
+  FolderGit2,
+  Gauge,
+  Layers3,
+  LoaderCircle,
+  Menu,
+  Play,
+  RefreshCw,
+  Rocket,
+  ServerCog,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  X,
+  Zap,
+} from "lucide-react";
+
+import {
+  createExperiment,
+  createProject,
+  downloadExport,
+  downloadProject,
+  downloadProjectDocumentation,
+  getAnalyticsSummary,
+  getAvailableModels,
+  getExperiment,
+  getExperiments,
+  getProjectDocumentation,
+  getProjectHistory,
+  getProjectQuality,
+  getProjectStatus,
+  getSystemReadiness,
+} from "./api";
+
+import AgentScene from "./components/AgentScene";
+
+import {
+  notifyProjectFinished,
+  prepareNotifications,
+} from "./notifications";
+
+import type {
+  AnalyticsSummary,
+  AvailableModel,
+  Experiment,
+  ExportKind,
+  GeneratedFile,
+  ProjectDocumentation,
+  ProjectQuality,
+  ProjectStatus,
+  RequestedExecutionMode,
+  SystemReadiness,
+} from "./types";
+
+import "./App.css";
+
+
+type AppView =
+  | "build"
+  | "projects"
+  | "research"
+  | "system"
+  | "workspace";
+
+type WorkspaceTab =
+  | "code"
+  | "overview"
+  | "activity"
+  | "models"
+  | "tests";
+
+
+const SAMPLE_PROMPT =
+  "Create a Python command-line expense tracker. " +
+  "Users must be able to add, list and delete expenses. " +
+  "Store expenses in JSON, validate invalid amounts and " +
+  "include automated tests.";
+
+
+const MODE_OPTIONS: Array<{
+  value: RequestedExecutionMode;
+  label: string;
+  description: string;
+  badge: string;
+}> = [
+  {
+    value: "auto",
+    label: "Auto route",
+    description:
+      "The router chooses the right speed and model team.",
+    badge: "Recommended",
+  },
+  {
+    value: "instant",
+    label: "Instant",
+    description:
+      "One lightweight model for a focused task.",
+    badge: "1 model",
+  },
+  {
+    value: "quick",
+    label: "Quick",
+    description:
+      "Two fast candidates with deterministic selection.",
+    badge: "2 models",
+  },
+  {
+    value: "balanced",
+    label: "Balanced",
+    description:
+      "Three candidates plus deeper review.",
+    badge: "3 models",
+  },
+  {
+    value: "full",
+    label: "Full ensemble",
+    description:
+      "Four coding models for demanding requirements.",
+    badge: "4 models",
+  },
+  {
+    value: "custom",
+    label: "Custom",
+    description:
+      "Choose up to four installed models.",
+    badge: "Manual",
+  },
+];
+
+
+function isRunning(
+  status: string,
+): boolean {
+  return (
+    status === "queued" ||
+    status === "running"
+  );
+}
+
+
+function isFinished(
+  status: string,
+): boolean {
+  return (
+    status === "completed" ||
+    status === "failed"
+  );
+}
+
+
+function formatDate(
+  value: string | null | undefined,
+): string {
+  if (!value) {
+    return "Just now";
+  }
+
+  const date = new Date(value);
+
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+
+  return date.toLocaleString();
+}
+
+
+function shortText(
+  value: string,
+  maximum = 78,
+): string {
+  const normalized =
+    value.replace(/\s+/g, " ").trim();
+
+  if (!normalized) {
+    return "Untitled project";
+  }
+
+  if (
+    normalized.length <= maximum
+  ) {
+    return normalized;
+  }
+
+  return (
+    normalized.slice(
+      0,
+      maximum - 3,
+    ) + "..."
+  );
+}
+
+
+function languageForFile(
+  file: GeneratedFile | undefined,
+): string {
+  if (!file) {
+    return "plaintext";
+  }
+
+  const aliases:
+    Record<string, string> = {
+      py: "python",
+      js: "javascript",
+      jsx: "javascript",
+      ts: "typescript",
+      tsx: "typescript",
+      md: "markdown",
+      txt: "plaintext",
+      text: "plaintext",
+      yml: "yaml",
+    };
+
+  const language =
+    file.language.toLowerCase();
+
+  return aliases[language] ?? language;
+}
+
+
+function statusLabel(
+  project: ProjectStatus,
+): string {
+  if (
+    project.status === "completed" &&
+    project.success
+  ) {
+    return "Verified";
+  }
+
+  if (project.status === "failed") {
+    return "Needs attention";
+  }
+
+  if (project.status === "running") {
+    return "Agents working";
+  }
+
+  return "Queued";
+}
+
+
+function App() {
+  const [
+    view,
+    setView,
+  ] = useState<AppView>("build");
+
+  const [
+    mobileNavigation,
+    setMobileNavigation,
+  ] = useState(false);
+
+  const [
+    prompt,
+    setPrompt,
+  ] = useState(SAMPLE_PROMPT);
+
+  const [
+    requestedMode,
+    setRequestedMode,
+  ] = useState<RequestedExecutionMode>(
+    "auto",
+  );
+
+  const [
+    selectedModels,
+    setSelectedModels,
+  ] = useState<string[]>([]);
+
+  const [
+    availableModels,
+    setAvailableModels,
+  ] = useState<AvailableModel[]>([]);
+
+  const [
+    maximumModels,
+    setMaximumModels,
+  ] = useState(4);
+
+  const [
+    readiness,
+    setReadiness,
+  ] = useState<SystemReadiness | null>(
+    null,
+  );
+
+  const [
+    history,
+    setHistory,
+  ] = useState<ProjectStatus[]>([]);
+
+  const [
+    project,
+    setProject,
+  ] = useState<ProjectStatus | null>(
+    null,
+  );
+
+  const [
+    selectedFilePath,
+    setSelectedFilePath,
+  ] = useState("");
+
+  const [
+    workspaceTab,
+    setWorkspaceTab,
+  ] = useState<WorkspaceTab>(
+    "code",
+  );
+
+  const [
+    quality,
+    setQuality,
+  ] = useState<ProjectQuality | null>(
+    null,
+  );
+
+  const [
+    documentation,
+    setDocumentation,
+  ] = useState<
+    ProjectDocumentation | null
+  >(null);
+
+  const [
+    analytics,
+    setAnalytics,
+  ] = useState<AnalyticsSummary | null>(
+    null,
+  );
+
+  const [
+    experiments,
+    setExperiments,
+  ] = useState<Experiment[]>([]);
+
+  const [
+    activeExperiment,
+    setActiveExperiment,
+  ] = useState<Experiment | null>(
+    null,
+  );
+
+  const [
+    experimentPrompt,
+    setExperimentPrompt,
+  ] = useState(SAMPLE_PROMPT);
+
+  const [
+    experimentBaseline,
+    setExperimentBaseline,
+  ] = useState(
+    "qwen2.5-coder:3b",
+  );
+
+  const [
+    experimentMode,
+    setExperimentMode,
+  ] = useState<
+    "auto" |
+    "quick" |
+    "balanced" |
+    "full"
+  >("auto");
+
+  const [
+    submitting,
+    setSubmitting,
+  ] = useState(false);
+
+  const [
+    loadingData,
+    setLoadingData,
+  ] = useState(true);
+
+  const [
+    error,
+    setError,
+  ] = useState<string | null>(
+    null,
+  );
+
+
+  useEffect(() => {
+    let active = true;
+
+    void (async () => {
+      const results =
+        await Promise.allSettled([
+          getAvailableModels(),
+          getSystemReadiness(),
+          getProjectHistory(),
+          getAnalyticsSummary(),
+          getExperiments(),
+        ]);
+
+      if (!active) {
+        return;
+      }
+
+      const modelsResult =
+        results[0];
+
+      if (
+        modelsResult.status ===
+        "fulfilled"
+      ) {
+        setAvailableModels(
+          modelsResult.value.models,
+        );
+
+        setMaximumModels(
+          modelsResult.value
+            .maximum_selected_models,
+        );
+      }
+
+      const readinessResult =
+        results[1];
+
+      if (
+        readinessResult.status ===
+        "fulfilled"
+      ) {
+        setReadiness(
+          readinessResult.value,
+        );
+      }
+
+      const historyResult =
+        results[2];
+
+      if (
+        historyResult.status ===
+        "fulfilled"
+      ) {
+        setHistory(
+          historyResult.value,
+        );
+      }
+
+      const analyticsResult =
+        results[3];
+
+      if (
+        analyticsResult.status ===
+        "fulfilled"
+      ) {
+        setAnalytics(
+          analyticsResult.value,
+        );
+      }
+
+      const experimentResult =
+        results[4];
+
+      if (
+        experimentResult.status ===
+        "fulfilled"
+      ) {
+        setExperiments(
+          experimentResult.value,
+        );
+      }
+
+      setLoadingData(false);
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+
+  useEffect(() => {
+    const jobId =
+      project?.job_id;
+
+    const currentStatus =
+      project?.status;
+
+    if (
+      !jobId ||
+      !currentStatus ||
+      !isRunning(currentStatus)
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const timer =
+      window.setInterval(
+        () => {
+          void getProjectStatus(
+            jobId,
+          )
+            .then((nextProject) => {
+              if (cancelled) {
+                return;
+              }
+
+              setProject(
+                nextProject,
+              );
+
+              setHistory(
+                (currentHistory) => [
+                  nextProject,
+                  ...currentHistory.filter(
+                    (item) =>
+                      item.job_id !==
+                      nextProject.job_id,
+                  ),
+                ],
+              );
+
+              if (
+                isFinished(
+                  nextProject.status,
+                )
+              ) {
+                void Promise.allSettled([
+                  getProjectQuality(
+                    nextProject.job_id,
+                  ),
+                  getProjectDocumentation(
+                    nextProject.job_id,
+                  ),
+                  getAnalyticsSummary(),
+                ]).then(
+                  (results) => {
+                    if (cancelled) {
+                      return;
+                    }
+
+                    if (
+                      results[0].status ===
+                      "fulfilled"
+                    ) {
+                      setQuality(
+                        results[0].value,
+                      );
+                    }
+
+                    if (
+                      results[1].status ===
+                      "fulfilled"
+                    ) {
+                      setDocumentation(
+                        results[1].value,
+                      );
+                    }
+
+                    if (
+                      results[2].status ===
+                      "fulfilled"
+                    ) {
+                      setAnalytics(
+                        results[2].value,
+                      );
+                    }
+                  },
+                );
+              }
+            })
+            .catch(
+              (pollError: unknown) => {
+                if (
+                  !cancelled &&
+                  pollError instanceof Error
+                ) {
+                  setError(
+                    pollError.message,
+                  );
+                }
+              },
+            );
+        },
+        2400,
+      );
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(
+        timer,
+      );
+    };
+  }, [
+    project?.job_id,
+    project?.status,
+  ]);
+
+
+  useEffect(() => {
+    if (
+      project &&
+      isFinished(project.status)
+    ) {
+      notifyProjectFinished({
+        jobId: project.job_id,
+        success:
+          project.status ===
+            "completed" &&
+          project.success === true,
+        selectedModel:
+          project.selected_model_name,
+        error: project.error,
+      });
+    }
+  }, [project]);
+
+
+  useEffect(() => {
+    const experimentId =
+      activeExperiment?.experiment_id;
+
+    const experimentStatus =
+      activeExperiment?.status;
+
+    if (
+      !experimentId ||
+      !experimentStatus ||
+      !isRunning(experimentStatus)
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const timer =
+      window.setInterval(
+        () => {
+          void getExperiment(
+            experimentId,
+          )
+            .then(
+              (nextExperiment) => {
+                if (cancelled) {
+                  return;
+                }
+
+                setActiveExperiment(
+                  nextExperiment,
+                );
+
+                setExperiments(
+                  (
+                    currentExperiments,
+                  ) => [
+                    nextExperiment,
+                    ...currentExperiments.filter(
+                      (item) =>
+                        item.experiment_id !==
+                        nextExperiment
+                          .experiment_id,
+                    ),
+                  ],
+                );
+              },
+            )
+            .catch(
+              (pollError: unknown) => {
+                if (
+                  !cancelled &&
+                  pollError instanceof Error
+                ) {
+                  setError(
+                    pollError.message,
+                  );
+                }
+              },
+            );
+        },
+        5000,
+      );
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(
+        timer,
+      );
+    };
+  }, [
+    activeExperiment?.experiment_id,
+    activeExperiment?.status,
+  ]);
+
+
+  const selectedFile =
+    project?.files.find(
+      (file) =>
+        file.path ===
+        selectedFilePath,
+    ) ??
+    project?.files[0];
+
+
+  function navigate(
+    nextView: AppView,
+  ): void {
+    setView(nextView);
+    setMobileNavigation(false);
+    setError(null);
+  }
+
+
+  function toggleModel(
+    modelId: string,
+  ): void {
+    setSelectedModels(
+      (currentModels) => {
+        if (
+          currentModels.includes(
+            modelId,
+          )
+        ) {
+          return currentModels.filter(
+            (item) =>
+              item !== modelId,
+          );
+        }
+
+        if (
+          currentModels.length >=
+          maximumModels
+        ) {
+          setError(
+            `Select a maximum of ` +
+            `${maximumModels} models.`,
+          );
+
+          return currentModels;
+        }
+
+        setError(null);
+
+        return [
+          ...currentModels,
+          modelId,
+        ];
+      },
+    );
+  }
+
+
+  async function submitProject():
+  Promise<void> {
+    if (!prompt.trim()) {
+      setError(
+        "Describe the project you want to build.",
+      );
+      return;
+    }
+
+    if (
+      requestedMode === "custom" &&
+      selectedModels.length === 0
+    ) {
+      setError(
+        "Select at least one model for Custom mode.",
+      );
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+
+    prepareNotifications();
+
+    try {
+      const created =
+        await createProject(
+          prompt,
+          requestedMode,
+          2,
+          3,
+          selectedModels,
+        );
+
+      const initialProject =
+        await getProjectStatus(
+          created.job_id,
+        );
+
+      setProject(
+        initialProject,
+      );
+
+      setSelectedFilePath(
+        initialProject.files[0]
+          ?.path ?? "",
+      );
+
+      setQuality(null);
+      setDocumentation(null);
+      setWorkspaceTab("code");
+      setView("workspace");
+
+      setHistory(
+        (currentHistory) => [
+          initialProject,
+          ...currentHistory.filter(
+            (item) =>
+              item.job_id !==
+              initialProject.job_id,
+          ),
+        ],
+      );
+    } catch (
+      submitError: unknown
+    ) {
+      setError(
+        submitError instanceof Error
+          ? submitError.message
+          : "Could not start the project.",
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+
+  async function openProject(
+    historyProject: ProjectStatus,
+  ): Promise<void> {
+    setError(null);
+
+    try {
+      const latest =
+        await getProjectStatus(
+          historyProject.job_id,
+        );
+
+      setProject(latest);
+
+      setSelectedFilePath(
+        latest.files[0]
+          ?.path ?? "",
+      );
+
+      setQuality(null);
+      setDocumentation(null);
+      setWorkspaceTab("code");
+      setView("workspace");
+
+      if (
+        isFinished(latest.status)
+      ) {
+        const results =
+          await Promise.allSettled([
+            getProjectQuality(
+              latest.job_id,
+            ),
+            getProjectDocumentation(
+              latest.job_id,
+            ),
+          ]);
+
+        if (
+          results[0].status ===
+          "fulfilled"
+        ) {
+          setQuality(
+            results[0].value,
+          );
+        }
+
+        if (
+          results[1].status ===
+          "fulfilled"
+        ) {
+          setDocumentation(
+            results[1].value,
+          );
+        }
+      }
+    } catch (
+      openError: unknown
+    ) {
+      setError(
+        openError instanceof Error
+          ? openError.message
+          : "Could not open the project.",
+      );
+    }
+  }
+
+
+  async function refreshReadiness():
+  Promise<void> {
+    setError(null);
+
+    try {
+      setReadiness(
+        await getSystemReadiness(),
+      );
+    } catch (
+      readinessError: unknown
+    ) {
+      setError(
+        readinessError instanceof Error
+          ? readinessError.message
+          : "Readiness check failed.",
+      );
+    }
+  }
+
+
+  async function startExperiment():
+  Promise<void> {
+    setError(null);
+    setSubmitting(true);
+
+    try {
+      const created =
+        await createExperiment({
+          prompt:
+            experimentPrompt.trim(),
+          baseline_model:
+            experimentBaseline,
+          proposed_mode:
+            experimentMode,
+          max_debug_attempts: 2,
+          max_test_repair_attempts: 3,
+        });
+
+      const experiment =
+        await getExperiment(
+          created.experiment_id,
+        );
+
+      setActiveExperiment(
+        experiment,
+      );
+
+      setExperiments(
+        (currentExperiments) => [
+          experiment,
+          ...currentExperiments,
+        ],
+      );
+    } catch (
+      experimentError: unknown
+    ) {
+      setError(
+        experimentError instanceof Error
+          ? experimentError.message
+          : "Could not start the experiment.",
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+
+  async function handleDownload():
+  Promise<void> {
+    if (!project) {
+      return;
+    }
+
+    setError(null);
+
+    try {
+      await downloadProject(
+        project.job_id,
+      );
+    } catch (
+      downloadError: unknown
+    ) {
+      setError(
+        downloadError instanceof Error
+          ? downloadError.message
+          : "Download failed.",
+      );
+    }
+  }
+
+
+  async function handleExport(
+    kind: ExportKind,
+  ): Promise<void> {
+    setError(null);
+
+    try {
+      await downloadExport(kind);
+    } catch (
+      exportError: unknown
+    ) {
+      setError(
+        exportError instanceof Error
+          ? exportError.message
+          : "Export failed.",
+      );
+    }
+  }
+
+
+  function renderNavigation() {
+    return (
+      <header className="app-header">
+        <button
+          className="brand"
+          type="button"
+          onClick={() =>
+            navigate("build")
+          }
+        >
+          <span className="brand-mark">
+            <Sparkles size={18} />
+          </span>
+
+          <span>
+            <strong>ForgeAgent</strong>
+            <small>
+              Multi-model coding system
+            </small>
+          </span>
+        </button>
+
+        <nav
+          className={
+            mobileNavigation
+              ? "primary-nav is-open"
+              : "primary-nav"
+          }
+        >
+          <button
+            className={
+              view === "build"
+                ? "is-active"
+                : ""
+            }
+            type="button"
+            onClick={() =>
+              navigate("build")
+            }
+          >
+            <Rocket size={16} />
+            Build
+          </button>
+
+          <button
+            className={
+              view === "projects" ||
+              view === "workspace"
+                ? "is-active"
+                : ""
+            }
+            type="button"
+            onClick={() =>
+              navigate("projects")
+            }
+          >
+            <FolderGit2 size={16} />
+            Projects
+          </button>
+
+          <button
+            className={
+              view === "research"
+                ? "is-active"
+                : ""
+            }
+            type="button"
+            onClick={() =>
+              navigate("research")
+            }
+          >
+            <FlaskConical size={16} />
+            Research
+          </button>
+
+          <button
+            className={
+              view === "system"
+                ? "is-active"
+                : ""
+            }
+            type="button"
+            onClick={() =>
+              navigate("system")
+            }
+          >
+            <ServerCog size={16} />
+            System
+          </button>
+        </nav>
+
+        <div className="header-actions">
+          <span
+            className={
+              readiness?.ready
+                ? "health-badge is-ready"
+                : "health-badge"
+            }
+          >
+            <span />
+            {readiness?.ready
+              ? "System ready"
+              : "Check system"}
+          </span>
+
+          <button
+            className="mobile-menu"
+            type="button"
+            aria-label="Toggle navigation"
+            onClick={() =>
+              setMobileNavigation(
+                (open) => !open,
+              )
+            }
+          >
+            {mobileNavigation
+              ? <X size={20} />
+              : <Menu size={20} />}
+          </button>
+        </div>
+      </header>
+    );
+  }
+
+
+  function renderError() {
+    if (!error) {
+      return null;
+    }
+
+    return (
+      <div className="error-banner">
+        <CircleAlert size={18} />
+        <span>{error}</span>
+
+        <button
+          type="button"
+          onClick={() =>
+            setError(null)
+          }
+          aria-label="Dismiss error"
+        >
+          <X size={17} />
+        </button>
+      </div>
+    );
+  }
+
+
+  function renderBuild() {
+    return (
+      <main className="build-page">
+        <section className="hero">
+          <AgentScene
+            activeStage="idle"
+            completed={false}
+            failed={false}
+          />
+
+          <div className="hero-glow" />
+
+          <div className="hero-content">
+            <div className="eyebrow">
+              <span>
+                <Sparkles size={13} />
+              </span>
+              Local agentic development
+            </div>
+
+            <h1>
+              Describe it.
+              <br />
+              <span>
+                Watch agents build it.
+              </span>
+            </h1>
+
+            <p>
+              Multiple local models analyze,
+              generate, test and repair your
+              project inside a secure Docker
+              environment.
+            </p>
+
+            <div className="prompt-composer">
+              <div className="composer-topline">
+                <div>
+                  <Bot size={17} />
+                  Project requirement
+                </div>
+
+                <span>
+                  {prompt.length.toLocaleString()}
+                  /20,000
+                </span>
+              </div>
+
+              <textarea
+                value={prompt}
+                maxLength={20_000}
+                placeholder={
+                  "What should the agents build?"
+                }
+                onChange={(event) =>
+                  setPrompt(
+                    event.target.value,
+                  )
+                }
+              />
+
+              <div className="composer-footer">
+                <button
+                  className="example-button"
+                  type="button"
+                  onClick={() =>
+                    setPrompt(
+                      SAMPLE_PROMPT,
+                    )
+                  }
+                >
+                  <Zap size={14} />
+                  Use example
+                </button>
+
+                <button
+                  className="generate-button"
+                  type="button"
+                  disabled={
+                    submitting ||
+                    !prompt.trim()
+                  }
+                  onClick={() =>
+                    void submitProject()
+                  }
+                >
+                  {submitting
+                    ? (
+                      <>
+                        <LoaderCircle
+                          className="spin"
+                          size={17}
+                        />
+                        Starting agents
+                      </>
+                    )
+                    : (
+                      <>
+                        <Play size={16} />
+                        Build project
+                      </>
+                    )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section className="build-controls">
+          <div className="section-heading">
+            <div>
+              <span className="section-kicker">
+                Execution strategy
+              </span>
+
+              <h2>
+                Choose how agents collaborate
+              </h2>
+            </div>
+
+            <p>
+              Auto routing keeps simple work
+              fast and reserves larger teams
+              for harder projects.
+            </p>
+          </div>
+
+          <div className="mode-grid">
+            {MODE_OPTIONS.map(
+              (mode) => (
+                <button
+                  key={mode.value}
+                  className={
+                    requestedMode ===
+                    mode.value
+                      ? "mode-card is-selected"
+                      : "mode-card"
+                  }
+                  type="button"
+                  onClick={() =>
+                    setRequestedMode(
+                      mode.value,
+                    )
+                  }
+                >
+                  <span className="mode-check">
+                    {requestedMode ===
+                    mode.value
+                      ? (
+                        <CheckCircle2
+                          size={17}
+                        />
+                      )
+                      : <span />}
+                  </span>
+
+                  <strong>{mode.label}</strong>
+                  <small>{mode.badge}</small>
+                  <p>{mode.description}</p>
+                </button>
+              ),
+            )}
+          </div>
+
+          {requestedMode === "custom" && (
+            <div className="model-picker">
+              <div className="model-picker-head">
+                <div>
+                  <Layers3 size={18} />
+                  <span>Select models</span>
+                </div>
+
+                <small>
+                  {selectedModels.length}/
+                  {maximumModels}
+                </small>
+              </div>
+
+              <div className="model-picker-grid">
+                {availableModels.map(
+                  (model) => {
+                    const selected =
+                      selectedModels.includes(
+                        model.model_id,
+                      );
+
+                    return (
+                      <button
+                        key={model.model_id}
+                        className={
+                          selected
+                            ? "model-option is-selected"
+                            : "model-option"
+                        }
+                        type="button"
+                        disabled={
+                          !model.installed
+                        }
+                        onClick={() =>
+                          toggleModel(
+                            model.model_id,
+                          )
+                        }
+                      >
+                        <span className="model-avatar">
+                          {model.provider
+                            .slice(0, 1)
+                            .toUpperCase()}
+                        </span>
+
+                        <span>
+                          <strong>
+                            {model.display_name}
+                          </strong>
+
+                          <small>
+                            {model.provider} ·{" "}
+                            {model.tier}
+                          </small>
+                        </span>
+
+                        <span
+                          className={
+                            model.installed
+                              ? "installed-dot"
+                              : "installed-dot is-off"
+                          }
+                        />
+                      </button>
+                    );
+                  },
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
+        <section className="recent-strip">
+          <div className="section-heading compact">
+            <div>
+              <span className="section-kicker">
+                Continue working
+              </span>
+
+              <h2>Recent projects</h2>
+            </div>
+
+            <button
+              className="text-button"
+              type="button"
+              onClick={() =>
+                navigate("projects")
+              }
+            >
+              View all
+              <ChevronRight size={16} />
+            </button>
+          </div>
+
+          <div className="recent-grid">
+            {history.slice(
+              0,
+              3,
+            ).map(
+              (historyProject) => (
+                <button
+                  key={
+                    historyProject.job_id
+                  }
+                  className="recent-card"
+                  type="button"
+                  onClick={() =>
+                    void openProject(
+                      historyProject,
+                    )
+                  }
+                >
+                  <div className="recent-icon">
+                    <Code2 size={19} />
+                  </div>
+
+                  <div>
+                    <strong>
+                      {shortText(
+                        historyProject.prompt,
+                        64,
+                      )}
+                    </strong>
+
+                    <span>
+                      {statusLabel(
+                        historyProject,
+                      )}
+                      {" · "}
+                      {formatDate(
+                        historyProject.updated_at,
+                      )}
+                    </span>
+                  </div>
+
+                  <ChevronRight size={17} />
+                </button>
+              ),
+            )}
+
+            {!loadingData &&
+              history.length === 0 && (
+                <div className="empty-card">
+                  <Sparkles size={20} />
+                  Your generated projects
+                  will appear here.
+                </div>
+              )}
+          </div>
+        </section>
+      </main>
+    );
+  }
+
+
+  function renderProjects() {
+    return (
+      <main className="content-page">
+        <div className="page-title">
+          <div>
+            <span className="section-kicker">
+              Saved locally
+            </span>
+
+            <h1>Project history</h1>
+
+            <p>
+              Reopen generated code,
+              verification output and model
+              decisions.
+            </p>
+          </div>
+
+          <button
+            className="primary-button"
+            type="button"
+            onClick={() =>
+              navigate("build")
+            }
+          >
+            <Rocket size={16} />
+            New project
+          </button>
+        </div>
+
+        <div className="project-list">
+          {history.map(
+            (historyProject) => (
+              <button
+                key={
+                  historyProject.job_id
+                }
+                className="project-row"
+                type="button"
+                onClick={() =>
+                  void openProject(
+                    historyProject,
+                  )
+                }
+              >
+                <div className="project-row-icon">
+                  <FileCode2 size={20} />
+                </div>
+
+                <div className="project-row-main">
+                  <strong>
+                    {shortText(
+                      historyProject.prompt,
+                      100,
+                    )}
+                  </strong>
+
+                  <span>
+                    {historyProject
+                      .selected_model_name ??
+                      "Model pending"}
+                    {" · "}
+                    {historyProject
+                      .execution_mode ??
+                      historyProject
+                        .requested_execution_mode}
+                  </span>
+                </div>
+
+                <div
+                  className={
+                    "status-chip " +
+                    `is-${historyProject.status}`
+                  }
+                >
+                  {statusLabel(
+                    historyProject,
+                  )}
+                </div>
+
+                <span className="project-date">
+                  {formatDate(
+                    historyProject.updated_at,
+                  )}
+                </span>
+
+                <ChevronRight size={18} />
+              </button>
+            ),
+          )}
+        </div>
+      </main>
+    );
+  }
+
+
+  function renderWorkspace() {
+    if (!project) {
+      return null;
+    }
+
+    const running =
+      isRunning(project.status);
+
+    return (
+      <main className="workspace">
+        <div className="workspace-topbar">
+          <button
+            className="icon-text-button"
+            type="button"
+            onClick={() =>
+              navigate("projects")
+            }
+          >
+            <ArrowLeft size={17} />
+            Projects
+          </button>
+
+          <div className="workspace-title">
+            <span>
+              {shortText(
+                project.prompt,
+                68,
+              )}
+            </span>
+
+            <small>
+              {project.job_id.slice(
+                0,
+                8,
+              )}
+            </small>
+          </div>
+
+          <div className="workspace-actions">
+            <span
+              className={
+                "status-chip " +
+                `is-${project.status}`
+              }
+            >
+              {running && (
+                <LoaderCircle
+                  className="spin"
+                  size={14}
+                />
+              )}
+
+              {statusLabel(project)}
+            </span>
+
+            <button
+              className="secondary-button"
+              type="button"
+              disabled={
+                !project.download_available
+              }
+              onClick={() =>
+                void handleDownload()
+              }
+            >
+              <Download size={16} />
+              Download
+            </button>
+          </div>
+        </div>
+
+        <section className="workspace-stage">
+          <AgentScene
+            activeStage={
+              project.current_stage
+            }
+            completed={
+              project.status ===
+                "completed" &&
+              project.success === true
+            }
+            failed={
+              project.status === "failed"
+            }
+          />
+
+          <div className="stage-content">
+            <span>
+              {project.current_stage
+                .replaceAll("_", " ")}
+            </span>
+
+            <h2>
+              {project.current_message}
+            </h2>
+
+            <div className="stage-meta">
+              <span>
+                <Bot size={14} />
+                {project
+                  .participating_models
+                  .length || 1}{" "}
+                active model
+                {project
+                  .participating_models
+                  .length === 1
+                  ? ""
+                  : "s"}
+              </span>
+
+              <span>
+                <ShieldCheck size={14} />
+                Docker verified
+              </span>
+            </div>
+          </div>
+        </section>
+
+        <div className="workspace-tabs">
+          {(
+            [
+              ["code", "Code", Code2],
+              [
+                "overview",
+                "Overview",
+                Gauge,
+              ],
+              [
+                "activity",
+                "Activity",
+                Activity,
+              ],
+              [
+                "models",
+                "Models",
+                Layers3,
+              ],
+              [
+                "tests",
+                "Tests",
+                Terminal,
+              ],
+            ] as const
+          ).map(
+            (
+              [
+                tab,
+                label,
+                Icon,
+              ],
+            ) => (
+              <button
+                key={tab}
+                className={
+                  workspaceTab === tab
+                    ? "is-active"
+                    : ""
+                }
+                type="button"
+                onClick={() =>
+                  setWorkspaceTab(tab)
+                }
+              >
+                <Icon size={15} />
+                {label}
+              </button>
+            ),
+          )}
+        </div>
+
+        {workspaceTab === "code" && (
+          <section className="code-workspace">
+            <aside className="file-explorer">
+              <div className="panel-title">
+                <FolderGit2 size={16} />
+                Files
+                <span>
+                  {project.files.length}
+                </span>
+              </div>
+
+              <div className="file-list">
+                {project.files.map(
+                  (file) => (
+                    <button
+                      key={file.path}
+                      className={
+                        selectedFile?.path ===
+                        file.path
+                          ? "is-active"
+                          : ""
+                      }
+                      type="button"
+                      onClick={() =>
+                        setSelectedFilePath(
+                          file.path,
+                        )
+                      }
+                    >
+                      <FileCode2
+                        size={15}
+                      />
+
+                      <span>{file.path}</span>
+                    </button>
+                  ),
+                )}
+              </div>
+            </aside>
+
+            <div className="editor-panel">
+              <div className="editor-header">
+                <span>
+                  {selectedFile?.path ??
+                    "No generated file"}
+                </span>
+
+                <small>
+                  {selectedFile?.language ??
+                    "plaintext"}
+                </small>
+              </div>
+
+              <div className="editor-frame">
+                <Editor
+                  height="100%"
+                  theme="vs-dark"
+                  language={languageForFile(
+                    selectedFile,
+                  )}
+                  value={
+                    selectedFile?.content ??
+                    "// Waiting for generated code..."
+                  }
+                  options={{
+                    readOnly: true,
+                    minimap: {
+                      enabled: false,
+                    },
+                    fontSize: 14,
+                    lineHeight: 22,
+                    padding: {
+                      top: 16,
+                    },
+                    smoothScrolling: true,
+                    scrollBeyondLastLine:
+                      false,
+                    automaticLayout: true,
+                    wordWrap: "on",
+                  }}
+                />
+              </div>
+            </div>
+          </section>
+        )}
+
+        {workspaceTab ===
+          "overview" && (
+          <section className="overview-grid">
+            <article className="metric-card">
+              <Gauge size={19} />
+              <span>Quality score</span>
+
+              <strong>
+                {quality
+                  ? `${quality.score}/100`
+                  : "Pending"}
+              </strong>
+
+              <small>
+                {quality?.grade
+                  ? `Grade ${quality.grade}`
+                  : "Run completes first"}
+              </small>
+            </article>
+
+            <article className="metric-card">
+              <Bot size={19} />
+              <span>Selected model</span>
+
+              <strong>
+                {project
+                  .selected_model_name ??
+                  "Routing"}
+              </strong>
+
+              <small>
+                {project.execution_mode ??
+                  "Pending mode"}
+              </small>
+            </article>
+
+            <article className="metric-card">
+              <ShieldCheck size={19} />
+              <span>Repair attempts</span>
+
+              <strong>
+                {project.debugger_attempts +
+                  project
+                    .test_repair_attempts}
+              </strong>
+
+              <small>
+                Source and test repairs
+              </small>
+            </article>
+
+            <article className="metric-card">
+              <FileCode2 size={19} />
+              <span>Generated files</span>
+
+              <strong>
+                {project.files.length}
+              </strong>
+
+              <small>
+                Ready to download
+              </small>
+            </article>
+
+            <article className="overview-panel">
+              <div className="panel-title">
+                <Sparkles size={16} />
+                Routing decision
+              </div>
+
+              <p>
+                {project.routing_reason ??
+                  "The router is analyzing the requirement."}
+              </p>
+
+              {project.selection_reason && (
+                <p>
+                  <strong>
+                    Candidate selection:
+                  </strong>{" "}
+                  {project.selection_reason}
+                </p>
+              )}
+            </article>
+
+            <article className="overview-panel">
+              <div className="panel-title">
+                <FileCode2 size={16} />
+                Documentation
+              </div>
+
+              <p>
+                {documentation
+                  ? (
+                    `${documentation.project_title} · ` +
+                    `${documentation.file_count} files · ` +
+                    documentation.languages.join(
+                      ", ",
+                    )
+                  )
+                  : (
+                    "Documentation becomes available " +
+                    "after generation."
+                  )}
+              </p>
+
+              <button
+                className="secondary-button"
+                type="button"
+                disabled={!documentation}
+                onClick={() => {
+                  if (project) {
+                    void downloadProjectDocumentation(
+                      project.job_id,
+                    );
+                  }
+                }}
+              >
+                <Download size={15} />
+                Download README
+              </button>
+            </article>
+          </section>
+        )}
+
+        {workspaceTab ===
+          "activity" && (
+          <section className="activity-panel">
+            {project.events.map(
+              (
+                event,
+                index,
+              ) => (
+                <div
+                  className="activity-row"
+                  key={
+                    `${event.stage}-${index}`
+                  }
+                >
+                  <span
+                    className={
+                      index ===
+                      project.events.length -
+                        1
+                        ? "activity-dot is-current"
+                        : "activity-dot"
+                    }
+                  />
+
+                  <div>
+                    <strong>
+                      {event.stage.replaceAll(
+                        "_",
+                        " ",
+                      )}
+                    </strong>
+
+                    <p>{event.message}</p>
+                  </div>
+                </div>
+              ),
+            )}
+          </section>
+        )}
+
+        {workspaceTab ===
+          "models" && (
+          <section className="candidate-grid">
+            {project.model_candidates.map(
+              (candidate) => (
+                <article
+                  className={
+                    candidate.success
+                      ? "candidate-card is-valid"
+                      : "candidate-card is-invalid"
+                  }
+                  key={candidate.model_id}
+                >
+                  <div className="candidate-head">
+                    <span className="model-avatar">
+                      {candidate.provider
+                        .slice(0, 1)
+                        .toUpperCase()}
+                    </span>
+
+                    <div>
+                      <strong>
+                        {candidate.display_name}
+                      </strong>
+
+                      <small>
+                        {candidate.provider}
+                      </small>
+                    </div>
+
+                    {candidate.success
+                      ? (
+                        <CheckCircle2
+                          size={18}
+                        />
+                      )
+                      : (
+                        <CircleAlert
+                          size={18}
+                        />
+                      )}
+                  </div>
+
+                  <div className="candidate-stats">
+                    <span>
+                      Score
+                      <strong>
+                        {candidate.validation_score}
+                      </strong>
+                    </span>
+
+                    <span>
+                      Duration
+                      <strong>
+                        {candidate.duration_seconds}s
+                      </strong>
+                    </span>
+                  </div>
+
+                  {candidate
+                    .validation_issues
+                    .map((issue) => (
+                      <p key={issue}>
+                        {issue}
+                      </p>
+                    ))}
+
+                  {candidate.error && (
+                    <p>{candidate.error}</p>
+                  )}
+                </article>
+              ),
+            )}
+          </section>
+        )}
+
+        {workspaceTab === "tests" && (
+          <section className="terminal-panel">
+            <div className="terminal-head">
+              <Terminal size={16} />
+              Docker test output
+            </div>
+
+            <pre>
+              {project.execution_stdout ||
+                project.execution_stderr ||
+                "Waiting for test execution..."}
+            </pre>
+          </section>
+        )}
+      </main>
+    );
+  }
+
+
+  function renderResearch() {
+    return (
+      <main className="content-page">
+        <div className="page-title">
+          <div>
+            <span className="section-kicker">
+              Evidence, not assumptions
+            </span>
+
+            <h1>Research dashboard</h1>
+
+            <p>
+              Evaluate routing, reliability,
+              repair behavior and model
+              performance using stored runs.
+            </p>
+          </div>
+
+          <div className="export-actions">
+            <button
+              type="button"
+              onClick={() =>
+                void handleExport(
+                  "experiments",
+                )
+              }
+            >
+              <Download size={15} />
+              Experiments CSV
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                void handleExport(
+                  "research",
+                )
+              }
+            >
+              <Download size={15} />
+              Research JSON
+            </button>
+          </div>
+        </div>
+
+        <section className="research-metrics">
+          <article>
+            <span>Total projects</span>
+
+            <strong>
+              {analytics?.total_projects ??
+                0}
+            </strong>
+          </article>
+
+          <article>
+            <span>Verified success</span>
+
+            <strong>
+              {analytics
+                ?.success_rate_percent ??
+                0}
+              %
+            </strong>
+          </article>
+
+          <article>
+            <span>Self-correction</span>
+
+            <strong>
+              {analytics
+                ?.self_correction_success_rate_percent ??
+                0}
+              %
+            </strong>
+          </article>
+
+          <article>
+            <span>Experiments</span>
+
+            <strong>
+              {experiments.length}
+            </strong>
+          </article>
+        </section>
+
+        <section className="experiment-layout">
+          <article className="experiment-builder">
+            <div className="panel-title">
+              <Beaker size={17} />
+              New controlled experiment
+            </div>
+
+            <label>
+              Requirement
+
+              <textarea
+                value={
+                  experimentPrompt
+                }
+                onChange={(event) =>
+                  setExperimentPrompt(
+                    event.target.value,
+                  )
+                }
+              />
+            </label>
+
+            <div className="form-row">
+              <label>
+                Baseline model
+
+                <select
+                  value={
+                    experimentBaseline
+                  }
+                  onChange={(event) =>
+                    setExperimentBaseline(
+                      event.target.value,
+                    )
+                  }
+                >
+                  {availableModels
+                    .filter(
+                      (model) =>
+                        model.installed,
+                    )
+                    .map((model) => (
+                      <option
+                        key={
+                          model.model_id
+                        }
+                        value={
+                          model.model_id
+                        }
+                      >
+                        {model.display_name}
+                      </option>
+                    ))}
+                </select>
+              </label>
+
+              <label>
+                Proposed mode
+
+                <select
+                  value={
+                    experimentMode
+                  }
+                  onChange={(event) =>
+                    setExperimentMode(
+                      event.target
+                        .value as
+                        | "auto"
+                        | "quick"
+                        | "balanced"
+                        | "full",
+                    )
+                  }
+                >
+                  <option value="auto">
+                    Auto
+                  </option>
+
+                  <option value="quick">
+                    Quick
+                  </option>
+
+                  <option value="balanced">
+                    Balanced
+                  </option>
+
+                  <option value="full">
+                    Full
+                  </option>
+                </select>
+              </label>
+            </div>
+
+            <button
+              className="primary-button"
+              type="button"
+              disabled={submitting}
+              onClick={() =>
+                void startExperiment()
+              }
+            >
+              <FlaskConical size={16} />
+              Run comparison
+            </button>
+          </article>
+
+          <article className="experiment-status">
+            <div className="panel-title">
+              <Activity size={17} />
+              Current experiment
+            </div>
+
+            {activeExperiment
+              ? (
+                <>
+                  <div
+                    className={
+                      "status-chip " +
+                      `is-${activeExperiment.status}`
+                    }
+                  >
+                    {activeExperiment.status}
+                  </div>
+
+                  <h3>
+                    {activeExperiment
+                      .current_stage
+                      .replaceAll(
+                        "_",
+                        " ",
+                      )}
+                  </h3>
+
+                  <p>
+                    {activeExperiment
+                      .current_message}
+                  </p>
+
+                  {activeExperiment
+                    .comparison && (
+                    <div className="comparison-result">
+                      <span>Winner</span>
+
+                      <strong>
+                        {activeExperiment
+                          .comparison
+                          .winner}
+                      </strong>
+
+                      <p>
+                        {activeExperiment
+                          .comparison
+                          .conclusion}
+                      </p>
+                    </div>
+                  )}
+                </>
+              )
+              : (
+                <div className="empty-state">
+                  <Beaker size={24} />
+                  Start a baseline-versus-router
+                  experiment.
+                </div>
+              )}
+          </article>
+        </section>
+
+        <section className="model-table-panel">
+          <div className="panel-title">
+            <Gauge size={17} />
+            Model performance
+          </div>
+
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th>Selected</th>
+                  <th>Project success</th>
+                  <th>Candidate runs</th>
+                  <th>Validity</th>
+                  <th>Average score</th>
+                </tr>
+              </thead>
+
+              <tbody>
+                {analytics
+                  ?.model_performance
+                  .map((model) => (
+                    <tr
+                      key={
+                        model.model_id
+                      }
+                    >
+                      <td>
+                        <strong>
+                          {model.display_name}
+                        </strong>
+
+                        <small>
+                          {model.model_id}
+                        </small>
+                      </td>
+
+                      <td>
+                        {model.selected_projects}
+                      </td>
+
+                      <td>
+                        {model.selected_success_rate}%
+                      </td>
+
+                      <td>
+                        {model.candidate_runs}
+                      </td>
+
+                      <td>
+                        {model.candidate_validity_rate}%
+                      </td>
+
+                      <td>
+                        {model.average_validation_score}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
+
+  function renderSystem() {
+    return (
+      <main className="content-page">
+        <div className="page-title">
+          <div>
+            <span className="section-kicker">
+              Local infrastructure
+            </span>
+
+            <h1>System readiness</h1>
+
+            <p>
+              Verify every dependency before
+              starting a long generation run.
+            </p>
+          </div>
+
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() =>
+              void refreshReadiness()
+            }
+          >
+            <RefreshCw size={16} />
+            Run checks
+          </button>
+        </div>
+
+        <section className="system-summary">
+          <div
+            className={
+              readiness?.ready
+                ? "system-orb is-ready"
+                : "system-orb"
+            }
+          >
+            {readiness?.ready
+              ? (
+                <CheckCircle2
+                  size={34}
+                />
+              )
+              : (
+                <CircleAlert
+                  size={34}
+                />
+              )}
+          </div>
+
+          <div>
+            <span>
+              {readiness?.ready
+                ? "All systems operational"
+                : "System needs attention"}
+            </span>
+
+            <p>
+              {readiness
+                ? (
+                  `${readiness.installed_model_count} ` +
+                  "models installed · " +
+                  `${readiness.error_count} errors · ` +
+                  `${readiness.warning_count} warnings`
+                )
+                : "Readiness data is loading."}
+            </p>
+          </div>
+        </section>
+
+        <section className="readiness-grid">
+          {readiness?.checks.map(
+            (check) => (
+              <article
+                key={check.name}
+                className={
+                  "readiness-card " +
+                  `is-${check.status}`
+                }
+              >
+                <div>
+                  {check.status === "ready"
+                    ? (
+                      <CheckCircle2
+                        size={19}
+                      />
+                    )
+                    : (
+                      <CircleAlert
+                        size={19}
+                      />
+                    )}
+
+                  <strong>
+                    {check.name.replaceAll(
+                      "_",
+                      " ",
+                    )}
+                  </strong>
+                </div>
+
+                <p>{check.message}</p>
+
+                <span>
+                  {check.required
+                    ? "Required"
+                    : "Optional"}
+                </span>
+              </article>
+            ),
+          )}
+        </section>
+      </main>
+    );
+  }
+
+
+  return (
+    <div className="app-shell">
+      {renderNavigation()}
+      {renderError()}
+
+      {view === "build" &&
+        renderBuild()}
+
+      {view === "projects" &&
+        renderProjects()}
+
+      {view === "workspace" &&
+        renderWorkspace()}
+
+      {view === "research" &&
+        renderResearch()}
+
+      {view === "system" &&
+        renderSystem()}
+    </div>
+  );
+}
+
+
+export default App;
+
+============================================================
+FILE: frontend\src\App.css
+============================================================
+
+/* =========================================================
+   ForgeAgent — Main Application Styles
+   ========================================================= */
+
+:root {
+  --app-bg: #05070d;
+  --panel-bg: rgba(13, 18, 31, 0.82);
+  --panel-solid: #0d121f;
+  --panel-soft: rgba(20, 27, 45, 0.68);
+  --panel-hover: rgba(27, 36, 58, 0.82);
+
+  --border: rgba(148, 163, 184, 0.16);
+  --border-strong: rgba(148, 163, 184, 0.28);
+
+  --text-primary: #f8fafc;
+  --text-secondary: #aab5c7;
+  --text-muted: #6f7c91;
+
+  --primary: #7c5cff;
+  --primary-light: #9b87ff;
+  --primary-dark: #5639dc;
+  --secondary: #19d3c5;
+  --blue: #4f8cff;
+  --success: #32d583;
+  --warning: #fbbf24;
+  --danger: #fb7185;
+
+  --shadow-soft:
+    0 18px 55px rgba(0, 0, 0, 0.3);
+  --shadow-primary:
+    0 16px 42px rgba(124, 92, 255, 0.28);
+
+  color: var(--text-primary);
+  background: var(--app-bg);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button {
+  color: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--primary-light);
+  outline-offset: 2px;
+}
+
+.app-shell {
+  width: 100%;
+  min-height: 100vh;
+  overflow-x: hidden;
+  color: var(--text-primary);
+  background:
+    radial-gradient(
+      circle at 15% 12%,
+      rgba(124, 92, 255, 0.13),
+      transparent 32%
+    ),
+    radial-gradient(
+      circle at 88% 16%,
+      rgba(25, 211, 197, 0.09),
+      transparent 30%
+    ),
+    linear-gradient(180deg, #070a12 0%, #05070d 100%);
+}
+
+/* =========================================================
+   Header and navigation
+   ========================================================= */
+
+.app-header {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  min-height: 72px;
+  padding: 0 34px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(5, 7, 13, 0.82);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  flex-shrink: 0;
+  border: 0;
+  padding: 0;
+  color: var(--text-primary);
+  background: transparent;
+  cursor: pointer;
+}
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid rgba(155, 135, 255, 0.42);
+  border-radius: 12px;
+  color: white;
+  background:
+    linear-gradient(
+      145deg,
+      var(--primary-light),
+      var(--primary-dark)
+    );
+  box-shadow:
+    0 8px 26px rgba(124, 92, 255, 0.34),
+    inset 0 1px rgba(255, 255, 255, 0.22);
+}
+
+.brand strong {
+  display: block;
+  font-size: 1rem;
+  letter-spacing: -0.02em;
+}
+
+.brand span {
+  display: block;
+  color: var(--text-muted);
+  font-size: 0.69rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.primary-nav {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-right: auto;
+}
+
+.primary-nav button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 39px;
+  padding: 0 13px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+  transition:
+    color 160ms ease,
+    border-color 160ms ease,
+    background 160ms ease;
+}
+
+.primary-nav button:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.primary-nav button.active {
+  border-color: rgba(124, 92, 255, 0.24);
+  color: white;
+  background: rgba(124, 92, 255, 0.14);
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.health-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 35px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.035);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.health-badge::before {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  content: "";
+}
+
+.health-badge.ready::before,
+.health-badge.completed::before {
+  background: var(--success);
+  box-shadow: 0 0 12px rgba(50, 213, 131, 0.7);
+}
+
+.health-badge.warning::before,
+.health-badge.running::before {
+  background: var(--warning);
+  box-shadow: 0 0 12px rgba(251, 191, 36, 0.6);
+}
+
+.health-badge.failed::before,
+.health-badge.error::before {
+  background: var(--danger);
+  box-shadow: 0 0 12px rgba(251, 113, 133, 0.6);
+}
+
+.mobile-menu {
+  display: none;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--panel-soft);
+  cursor: pointer;
+}
+
+/* =========================================================
+   Shared controls
+   ========================================================= */
+
+.primary-button,
+.secondary-button,
+.icon-text-button,
+.text-button,
+.generate-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition:
+    transform 160ms ease,
+    border-color 160ms ease,
+    background 160ms ease,
+    box-shadow 160ms ease,
+    opacity 160ms ease;
+}
+
+.primary-button,
+.generate-button {
+  border: 1px solid rgba(178, 165, 255, 0.45);
+  color: white;
+  background:
+    linear-gradient(
+      135deg,
+      var(--primary-light),
+      var(--primary-dark)
+    );
+  box-shadow: var(--shadow-primary);
+}
+
+.primary-button {
+  min-height: 42px;
+  padding: 0 17px;
+}
+
+.generate-button {
+  min-height: 48px;
+  padding: 0 21px;
+  white-space: nowrap;
+}
+
+.primary-button:hover:not(:disabled),
+.generate-button:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow:
+    0 19px 46px rgba(124, 92, 255, 0.38);
+}
+
+.secondary-button,
+.icon-text-button {
+  min-height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.secondary-button:hover:not(:disabled),
+.icon-text-button:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: white;
+  background: rgba(255, 255, 255, 0.075);
+}
+
+.text-button {
+  padding: 6px 4px;
+  border: 0;
+  color: var(--primary-light);
+  background: transparent;
+}
+
+.text-button:hover {
+  color: white;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.52;
+  transform: none !important;
+}
+
+.error-banner {
+  position: relative;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 9px 20px;
+  border-bottom: 1px solid rgba(251, 113, 133, 0.3);
+  color: #fecdd3;
+  background: rgba(159, 18, 57, 0.28);
+  font-size: 0.88rem;
+}
+
+/* =========================================================
+   Build landing page
+   ========================================================= */
+
+.build-page {
+  width: 100%;
+}
+
+.hero {
+  position: relative;
+  display: grid;
+  grid-template-columns:
+    minmax(0, 1.05fr)
+    minmax(390px, 0.95fr);
+  align-items: center;
+  gap: 34px;
+  width: min(1440px, calc(100% - 64px));
+  min-height: 690px;
+  margin: 0 auto;
+  padding: 68px 0 56px;
+  isolation: isolate;
+}
+
+.hero-glow {
+  position: absolute;
+  z-index: -2;
+  top: 14%;
+  left: -14%;
+  width: 620px;
+  height: 620px;
+  border-radius: 50%;
+  background:
+    radial-gradient(
+      circle,
+      rgba(124, 92, 255, 0.16),
+      transparent 65%
+    );
+  filter: blur(15px);
+  pointer-events: none;
+}
+
+.hero-content {
+  position: relative;
+  z-index: 4;
+  max-width: 730px;
+}
+
+.eyebrow,
+.section-kicker {
+  margin: 0 0 13px;
+  color: var(--secondary);
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.17em;
+  text-transform: uppercase;
+}
+
+.hero-content h1 {
+  max-width: 780px;
+  margin: 0;
+  font-size: clamp(3.15rem, 6vw, 6.2rem);
+  font-weight: 770;
+  line-height: 0.98;
+  letter-spacing: -0.065em;
+}
+
+.hero-content h1 span {
+  color: transparent;
+  background:
+    linear-gradient(
+      110deg,
+      #ffffff 15%,
+      #a995ff 48%,
+      #28e4d4 92%
+    );
+  background-clip: text;
+  -webkit-background-clip: text;
+}
+
+.hero-content > p:not(.eyebrow) {
+  max-width: 630px;
+  margin: 24px 0 30px;
+  color: var(--text-secondary);
+  font-size: 1.05rem;
+  line-height: 1.78;
+}
+
+.hero > canvas,
+.hero .agent-scene,
+.hero [data-agent-scene] {
+  position: absolute !important;
+  z-index: 1;
+  top: 30px;
+  right: -42px;
+  width: 52% !important;
+  height: calc(100% - 60px) !important;
+}
+
+.prompt-composer {
+  position: relative;
+  z-index: 6;
+  max-width: 760px;
+  overflow: hidden;
+  border: 1px solid rgba(155, 135, 255, 0.31);
+  border-radius: 20px;
+  background: rgba(12, 16, 28, 0.9);
+  box-shadow:
+    0 30px 80px rgba(0, 0, 0, 0.38),
+    0 0 0 1px rgba(255, 255, 255, 0.02),
+    0 0 70px rgba(124, 92, 255, 0.12);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+}
+
+.prompt-composer:focus-within {
+  border-color: rgba(155, 135, 255, 0.72);
+  box-shadow:
+    0 30px 80px rgba(0, 0, 0, 0.4),
+    0 0 0 3px rgba(124, 92, 255, 0.09),
+    0 0 80px rgba(124, 92, 255, 0.17);
+}
+
+.composer-topline {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 14px 18px 0;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.prompt-composer textarea {
+  display: block;
+  width: 100%;
+  min-height: 145px;
+  resize: vertical;
+  padding: 17px 18px;
+  border: 0;
+  outline: 0;
+  color: var(--text-primary);
+  background: transparent;
+  font-size: 1rem;
+  line-height: 1.65;
+}
+
+.prompt-composer textarea::placeholder {
+  color: #69758a;
+}
+
+.composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 14px;
+  border-top: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.024);
+}
+
+.example-button {
+  border: 0;
+  padding: 8px 7px;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+}
+
+.example-button:hover {
+  color: white;
+}
+
+.build-controls {
+  width: min(1200px, calc(100% - 64px));
+  margin: 0 auto;
+  padding: 38px 0 76px;
+}
+
+.section-heading {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 25px;
+  margin-bottom: 21px;
+}
+
+.section-heading h2,
+.page-title h1 {
+  margin: 0;
+  letter-spacing: -0.035em;
+}
+
+.section-heading h2 {
+  font-size: clamp(1.55rem, 3vw, 2.15rem);
+}
+
+.section-heading p,
+.page-title p {
+  margin: 7px 0 0;
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
+.mode-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mode-card {
+  position: relative;
+  min-height: 150px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  color: var(--text-secondary);
+  text-align: left;
+  background:
+    linear-gradient(
+      145deg,
+      rgba(255, 255, 255, 0.045),
+      rgba(255, 255, 255, 0.018)
+    );
+  cursor: pointer;
+  transition:
+    transform 170ms ease,
+    border-color 170ms ease,
+    background 170ms ease;
+}
+
+.mode-card:hover {
+  transform: translateY(-3px);
+  border-color: var(--border-strong);
+  background: var(--panel-hover);
+}
+
+.mode-card.active,
+.mode-card.selected {
+  border-color: rgba(155, 135, 255, 0.65);
+  color: white;
+  background:
+    linear-gradient(
+      145deg,
+      rgba(124, 92, 255, 0.22),
+      rgba(25, 211, 197, 0.06)
+    );
+}
+
+.mode-card strong {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--text-primary);
+  font-size: 1rem;
+}
+
+.mode-card p {
+  margin: 0;
+  color: inherit;
+  font-size: 0.8rem;
+  line-height: 1.55;
+}
+
+.mode-check {
+  position: absolute;
+  top: 13px;
+  right: 13px;
+  display: grid;
+  place-items: center;
+  width: 23px;
+  height: 23px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  color: transparent;
+  background: rgba(0, 0, 0, 0.15);
+}
+
+.mode-card.active .mode-check,
+.mode-card.selected .mode-check {
+  border-color: var(--primary-light);
+  color: white;
+  background: var(--primary);
+}
+
+.model-picker {
+  margin-top: 26px;
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--panel-soft);
+}
+
+.model-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin-bottom: 18px;
+}
+
+.model-picker-head h3 {
+  margin: 0 0 5px;
+}
+
+.model-picker-head p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+}
+
+.model-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 11px;
+}
+
+.model-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 72px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  color: var(--text-secondary);
+  text-align: left;
+  background: rgba(255, 255, 255, 0.025);
+  cursor: pointer;
+  transition:
+    border-color 150ms ease,
+    background 150ms ease,
+    transform 150ms ease;
+}
+
+.model-option:hover {
+  transform: translateY(-2px);
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.model-option.selected,
+.model-option.active {
+  border-color: rgba(25, 211, 197, 0.55);
+  background: rgba(25, 211, 197, 0.08);
+}
+
+.model-avatar {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  border: 1px solid rgba(155, 135, 255, 0.25);
+  border-radius: 13px;
+  color: var(--primary-light);
+  background: rgba(124, 92, 255, 0.11);
+  font-weight: 800;
+}
+
+.model-option strong {
+  display: block;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 0.85rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-option span {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+.installed-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--panel-solid);
+  border-radius: 50%;
+  background: var(--success);
+}
+
+.recent-strip {
+  width: min(1200px, calc(100% - 64px));
+  margin: 0 auto;
+  padding: 0 0 80px;
+}
+
+.recent-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.recent-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 102px;
+  padding: 17px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  text-align: left;
+  background: var(--panel-soft);
+  cursor: pointer;
+  transition:
+    transform 160ms ease,
+    border-color 160ms ease,
+    background 160ms ease;
+}
+
+.recent-card:hover {
+  transform: translateY(-3px);
+  border-color: var(--border-strong);
+  background: var(--panel-hover);
+}
+
+.recent-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
+  color: var(--primary-light);
+  background: rgba(124, 92, 255, 0.12);
+}
+
+.recent-card strong {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-primary);
+  line-clamp: 2;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.recent-card p {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+/* =========================================================
+   Pages and project history
+   ========================================================= */
+
+.content-page {
+  width: min(1380px, calc(100% - 64px));
+  margin: 0 auto;
+  padding: 50px 0 82px;
+}
+
+.page-title {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 25px;
+  margin-bottom: 28px;
+}
+
+.page-title h1 {
+  font-size: clamp(2rem, 4vw, 3.3rem);
+}
+
+.project-list {
+  display: grid;
+  gap: 11px;
+}
+
+.project-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 16px;
+  min-height: 82px;
+  padding: 15px 17px;
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  background: var(--panel-soft);
+  cursor: pointer;
+  transition:
+    transform 150ms ease,
+    border-color 150ms ease,
+    background 150ms ease;
+}
+
+.project-row:hover {
+  transform: translateX(3px);
+  border-color: var(--border-strong);
+  background: var(--panel-hover);
+}
+
+.project-row-icon {
+  display: grid;
+  place-items: center;
+  width: 45px;
+  height: 45px;
+  border-radius: 13px;
+  color: var(--secondary);
+  background: rgba(25, 211, 197, 0.08);
+}
+
+.project-row-main {
+  min-width: 0;
+}
+
+.project-row-main strong {
+  display: block;
+  overflow: hidden;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-row-main p {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 5px 0 0;
+  color: var(--text-muted);
+  font-size: 0.79rem;
+  line-clamp: 1;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+}
+
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 27px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.035);
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-transform: capitalize;
+  white-space: nowrap;
+}
+
+.status-chip.completed,
+.status-chip.ready,
+.status-chip.success {
+  border-color: rgba(50, 213, 131, 0.28);
+  color: #86efac;
+  background: rgba(50, 213, 131, 0.09);
+}
+
+.status-chip.running,
+.status-chip.queued {
+  border-color: rgba(251, 191, 36, 0.28);
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.status-chip.failed,
+.status-chip.error {
+  border-color: rgba(251, 113, 133, 0.3);
+  color: #fda4af;
+  background: rgba(251, 113, 133, 0.09);
+}
+
+.project-date {
+  color: var(--text-muted);
+  font-size: 0.77rem;
+  white-space: nowrap;
+}
+
+.empty-card,
+.empty-state {
+  display: grid;
+  place-items: center;
+  min-height: 220px;
+  padding: 32px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 18px;
+  color: var(--text-muted);
+  text-align: center;
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.empty-state h3 {
+  margin: 13px 0 6px;
+  color: var(--text-primary);
+}
+
+.empty-state p {
+  max-width: 470px;
+  margin: 0;
+  line-height: 1.6;
+}
+
+/* =========================================================
+   Workspace
+   ========================================================= */
+
+.workspace {
+  min-height: calc(100vh - 72px);
+  background: #070a12;
+}
+
+.workspace-topbar {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 18px;
+  min-height: 68px;
+  padding: 11px 24px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(9, 13, 23, 0.94);
+}
+
+.workspace-title {
+  min-width: 0;
+}
+
+.workspace-title strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-title span {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.workspace-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.workspace-stage {
+  position: relative;
+  display: grid;
+  grid-template-columns:
+    minmax(310px, 0.72fr)
+    minmax(500px, 1.28fr);
+  min-height: 330px;
+  overflow: hidden;
+  border-bottom: 1px solid var(--border);
+  background:
+    radial-gradient(
+      circle at 74% 52%,
+      rgba(124, 92, 255, 0.13),
+      transparent 36%
+    ),
+    linear-gradient(
+      120deg,
+      #0b1020,
+      #080b14
+    );
+}
+
+.workspace-stage > canvas,
+.workspace-stage .agent-scene,
+.workspace-stage [data-agent-scene] {
+  position: absolute !important;
+  top: 0;
+  right: 0;
+  width: 62% !important;
+  height: 100% !important;
+}
+
+.stage-content {
+  position: relative;
+  z-index: 4;
+  align-self: center;
+  padding: 35px 20px 35px 48px;
+}
+
+.stage-content h2 {
+  max-width: 520px;
+  margin: 0;
+  font-size: clamp(1.75rem, 3.5vw, 3.1rem);
+  line-height: 1.08;
+  letter-spacing: -0.045em;
+}
+
+.stage-content p {
+  max-width: 540px;
+  margin: 14px 0 0;
+  color: var(--text-secondary);
+  line-height: 1.68;
+}
+
+.stage-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.stage-meta span {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 0.74rem;
+}
+
+.workspace-tabs {
+  display: flex;
+  gap: 3px;
+  overflow-x: auto;
+  padding: 9px 22px 0;
+  border-bottom: 1px solid var(--border);
+  background: #090d17;
+  scrollbar-width: thin;
+}
+
+.workspace-tabs button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 45px;
+  padding: 0 15px;
+  border: 0;
+  color: var(--text-muted);
+  background: transparent;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.workspace-tabs button:hover {
+  color: var(--text-primary);
+}
+
+.workspace-tabs button.active {
+  color: white;
+}
+
+.workspace-tabs button.active::after {
+  position: absolute;
+  right: 10px;
+  bottom: -1px;
+  left: 10px;
+  height: 2px;
+  border-radius: 2px;
+  background:
+    linear-gradient(
+      90deg,
+      var(--primary),
+      var(--secondary)
+    );
+  content: "";
+}
+
+/* =========================================================
+   Code editor
+   ========================================================= */
+
+.code-workspace {
+  display: grid;
+  grid-template-columns: 250px minmax(0, 1fr);
+  min-height: 610px;
+}
+
+.file-explorer {
+  min-width: 0;
+  border-right: 1px solid var(--border);
+  background: #080b13;
+}
+
+.panel-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 48px;
+  padding: 0 15px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.file-list {
+  padding: 8px;
+}
+
+.file-list button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 37px;
+  padding: 0 10px;
+  overflow: hidden;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  text-align: left;
+  background: transparent;
+  cursor: pointer;
+}
+
+.file-list button:hover {
+  color: white;
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.file-list button.active {
+  border-color: rgba(124, 92, 255, 0.19);
+  color: white;
+  background: rgba(124, 92, 255, 0.12);
+}
+
+.file-list button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-panel {
+  min-width: 0;
+  background: #090c14;
+}
+
+.editor-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 48px;
+  padding: 0 15px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+  background: #0b0f19;
+  font-size: 0.8rem;
+}
+
+.editor-frame {
+  height: 562px;
+  overflow: hidden;
+}
+
+/* =========================================================
+   Overview, activity, models and tests
+   ========================================================= */
+
+.overview-grid,
+.research-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 13px;
+  padding: 24px;
+}
+
+.metric-card {
+  min-height: 130px;
+  padding: 19px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background:
+    linear-gradient(
+      145deg,
+      rgba(255, 255, 255, 0.05),
+      rgba(255, 255, 255, 0.018)
+    );
+}
+
+.metric-card svg {
+  color: var(--primary-light);
+}
+
+.metric-card span {
+  display: block;
+  margin-top: 17px;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.metric-card strong {
+  display: block;
+  margin-top: 5px;
+  font-size: 1.45rem;
+  letter-spacing: -0.035em;
+}
+
+.overview-panel,
+.activity-panel,
+.terminal-panel,
+.model-table-panel,
+.experiment-builder,
+.experiment-status {
+  margin: 0 24px 24px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 17px;
+  background: var(--panel-soft);
+}
+
+.overview-panel {
+  padding: 22px;
+}
+
+.overview-panel h3 {
+  margin: 0 0 12px;
+}
+
+.overview-panel p {
+  color: var(--text-secondary);
+  line-height: 1.7;
+}
+
+.overview-panel ol,
+.overview-panel ul {
+  margin: 12px 0 0;
+  padding-left: 22px;
+  color: var(--text-secondary);
+}
+
+.overview-panel li {
+  margin: 8px 0;
+  line-height: 1.55;
+}
+
+.activity-panel {
+  padding: 8px;
+}
+
+.activity-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 13px;
+  padding: 13px 12px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.09);
+}
+
+.activity-row:last-child {
+  border-bottom: 0;
+}
+
+.activity-dot {
+  width: 10px;
+  height: 10px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--primary);
+  box-shadow: 0 0 14px rgba(124, 92, 255, 0.55);
+}
+
+.activity-row strong {
+  display: block;
+  color: var(--text-primary);
+  font-size: 0.83rem;
+  text-transform: capitalize;
+}
+
+.activity-row p {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.candidate-grid {
+  display: grid;
+  grid-template-columns:
+    repeat(auto-fit, minmax(255px, 1fr));
+  gap: 13px;
+  padding: 24px;
+}
+
+.candidate-card {
+  padding: 17px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--panel-soft);
+}
+
+.candidate-card.selected {
+  border-color: rgba(50, 213, 131, 0.5);
+  box-shadow:
+    inset 0 0 0 1px rgba(50, 213, 131, 0.1);
+}
+
+.candidate-card.failed {
+  border-color: rgba(251, 113, 133, 0.32);
+}
+
+.candidate-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 13px;
+}
+
+.candidate-head strong {
+  display: block;
+}
+
+.candidate-head span {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-muted);
+  font-size: 0.73rem;
+}
+
+.candidate-stats {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 9px;
+  margin-top: 18px;
+}
+
+.candidate-stats div {
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.candidate-stats span {
+  display: block;
+  color: var(--text-muted);
+  font-size: 0.68rem;
+}
+
+.candidate-stats strong {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.88rem;
+}
+
+.terminal-panel {
+  background: #05070c;
+}
+
+.terminal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 45px;
+  padding: 0 15px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+  background: #0b0f18;
+  font-size: 0.76rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.terminal-panel pre {
+  min-height: 280px;
+  max-height: 540px;
+  margin: 0;
+  overflow: auto;
+  padding: 18px;
+  color: #b8f7d4;
+  font-family:
+    "SFMono-Regular",
+    Consolas,
+    "Liberation Mono",
+    monospace;
+  font-size: 0.8rem;
+  line-height: 1.62;
+  white-space: pre-wrap;
+}
+
+/* =========================================================
+   Research
+   ========================================================= */
+
+.experiment-layout {
+  display: grid;
+  grid-template-columns:
+    minmax(340px, 0.84fr)
+    minmax(420px, 1.16fr);
+  gap: 18px;
+}
+
+.experiment-builder,
+.experiment-status {
+  margin: 0;
+  padding: 22px;
+}
+
+.experiment-builder h2,
+.experiment-status h2,
+.model-table-panel h2 {
+  margin: 0 0 7px;
+}
+
+.experiment-builder > p,
+.experiment-status > p {
+  margin: 0 0 19px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
+.experiment-builder label,
+.form-row label {
+  display: block;
+  margin-bottom: 7px;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.experiment-builder textarea,
+.experiment-builder input,
+.experiment-builder select,
+.form-row input,
+.form-row select {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  outline: 0;
+  color: var(--text-primary);
+  background: rgba(4, 7, 13, 0.7);
+}
+
+.experiment-builder textarea {
+  min-height: 145px;
+  resize: vertical;
+  padding: 13px;
+  line-height: 1.55;
+}
+
+.experiment-builder input,
+.experiment-builder select,
+.form-row input,
+.form-row select {
+  min-height: 43px;
+  padding: 0 12px;
+}
+
+.experiment-builder textarea:focus,
+.experiment-builder input:focus,
+.experiment-builder select:focus,
+.form-row input:focus,
+.form-row select:focus {
+  border-color: var(--primary-light);
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 13px;
+  margin: 15px 0;
+}
+
+.comparison-result {
+  display: grid;
+  gap: 12px;
+  margin-top: 17px;
+}
+
+.comparison-result > div {
+  padding: 15px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.comparison-result strong {
+  display: block;
+}
+
+.comparison-result p {
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.model-table-panel {
+  margin: 28px 0 0;
+  padding: 22px;
+}
+
+.table-scroll {
+  overflow-x: auto;
+  margin-top: 17px;
+}
+
+.table-scroll table {
+  width: 100%;
+  min-width: 760px;
+  border-collapse: collapse;
+}
+
+.table-scroll th,
+.table-scroll td {
+  padding: 13px 12px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  font-size: 0.8rem;
+}
+
+.table-scroll th {
+  color: var(--text-muted);
+  font-size: 0.69rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.table-scroll td {
+  color: var(--text-secondary);
+}
+
+.table-scroll tr:last-child td {
+  border-bottom: 0;
+}
+
+.export-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 24px;
+}
+
+/* =========================================================
+   System readiness
+   ========================================================= */
+
+.system-summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 25px;
+  margin-bottom: 25px;
+  padding: 24px;
+  border: 1px solid var(--border);
+  border-radius: 19px;
+  background:
+    linear-gradient(
+      135deg,
+      rgba(50, 213, 131, 0.08),
+      rgba(124, 92, 255, 0.08)
+    );
+}
+
+.system-orb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 74px;
+  height: 74px;
+  border: 1px solid rgba(50, 213, 131, 0.36);
+  border-radius: 50%;
+  color: var(--success);
+  background: rgba(50, 213, 131, 0.09);
+  box-shadow:
+    0 0 42px rgba(50, 213, 131, 0.17);
+}
+
+.system-orb::after {
+  position: absolute;
+  inset: -7px;
+  border: 1px solid rgba(50, 213, 131, 0.14);
+  border-radius: inherit;
+  content: "";
+}
+
+.system-summary h2 {
+  margin: 0;
+}
+
+.system-summary p {
+  margin: 8px 0 0;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.readiness-grid {
+  display: grid;
+  grid-template-columns:
+    repeat(auto-fit, minmax(280px, 1fr));
+  gap: 13px;
+}
+
+.readiness-card {
+  min-height: 150px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--panel-soft);
+}
+
+.readiness-card.ready {
+  border-color: rgba(50, 213, 131, 0.24);
+}
+
+.readiness-card.warning {
+  border-color: rgba(251, 191, 36, 0.26);
+}
+
+.readiness-card.error {
+  border-color: rgba(251, 113, 133, 0.29);
+}
+
+.readiness-card > div:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 15px;
+}
+
+.readiness-card h3 {
+  margin: 0;
+  font-size: 0.95rem;
+  text-transform: capitalize;
+}
+
+.readiness-card p {
+  margin: 14px 0 0;
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  line-height: 1.6;
+}
+
+/* =========================================================
+   Loading
+   ========================================================= */
+
+.spin {
+  animation: spin 900ms linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* =========================================================
+   Responsive layout
+   ========================================================= */
+
+@media (max-width: 1180px) {
+  .mode-grid {
+    grid-template-columns:
+      repeat(3, minmax(0, 1fr));
+  }
+
+  .model-picker-grid {
+    grid-template-columns:
+      repeat(3, minmax(0, 1fr));
+  }
+
+  .overview-grid,
+  .research-metrics {
+    grid-template-columns:
+      repeat(2, minmax(0, 1fr));
+  }
+
+  .hero {
+    grid-template-columns:
+      minmax(0, 1fr)
+      minmax(320px, 0.7fr);
+  }
+
+  .hero > canvas,
+  .hero .agent-scene,
+  .hero [data-agent-scene] {
+    right: -90px;
+    width: 54% !important;
+  }
+}
+
+@media (max-width: 940px) {
+  .app-header {
+    padding: 0 20px;
+  }
+
+  .primary-nav {
+    position: absolute;
+    top: 72px;
+    right: 16px;
+    left: 16px;
+    display: none;
+    flex-direction: column;
+    align-items: stretch;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 15px;
+    background: rgba(9, 13, 23, 0.98);
+    box-shadow: var(--shadow-soft);
+  }
+
+  .primary-nav.open {
+    display: flex;
+  }
+
+  .mobile-menu {
+    display: grid;
+    place-items: center;
+  }
+
+  .header-actions .health-badge {
+    display: none;
+  }
+
+  .hero {
+    display: block;
+    width: min(760px, calc(100% - 36px));
+    min-height: auto;
+    padding: 67px 0 370px;
+  }
+
+  .hero-content {
+    max-width: none;
+  }
+
+  .hero > canvas,
+  .hero .agent-scene,
+  .hero [data-agent-scene] {
+    top: auto;
+    right: 0;
+    bottom: 8px;
+    left: 0;
+    width: 100% !important;
+    height: 370px !important;
+  }
+
+  .build-controls,
+  .recent-strip,
+  .content-page {
+    width: min(100% - 36px, 900px);
+  }
+
+  .model-picker-grid {
+    grid-template-columns:
+      repeat(2, minmax(0, 1fr));
+  }
+
+  .recent-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .workspace-stage {
+    grid-template-columns: 1fr;
+    min-height: 440px;
+  }
+
+  .workspace-stage > canvas,
+  .workspace-stage .agent-scene,
+  .workspace-stage [data-agent-scene] {
+    top: auto;
+    bottom: 0;
+    width: 100% !important;
+    height: 68% !important;
+  }
+
+  .stage-content {
+    align-self: start;
+    padding: 30px 25px;
+  }
+
+  .code-workspace {
+    grid-template-columns: 210px minmax(0, 1fr);
+  }
+
+  .experiment-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 700px) {
+  .app-header {
+    min-height: 64px;
+    padding: 0 14px;
+  }
+
+  .brand span {
+    display: none;
+  }
+
+  .primary-nav {
+    top: 64px;
+  }
+
+  .hero {
+    width: calc(100% - 28px);
+    padding-top: 48px;
+  }
+
+  .hero-content h1 {
+    font-size: clamp(2.65rem, 14vw, 4rem);
+  }
+
+  .hero-content > p:not(.eyebrow) {
+    font-size: 0.95rem;
+  }
+
+  .composer-footer {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .generate-button {
+    width: 100%;
+  }
+
+  .build-controls,
+  .recent-strip,
+  .content-page {
+    width: calc(100% - 28px);
+  }
+
+  .mode-grid,
+  .model-picker-grid,
+  .overview-grid,
+  .research-metrics {
+    grid-template-columns: 1fr;
+  }
+
+  .mode-card {
+    min-height: 125px;
+  }
+
+  .section-heading,
+  .page-title {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .project-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+
+  .project-date {
+    display: none;
+  }
+
+  .workspace-topbar {
+    grid-template-columns: auto minmax(0, 1fr);
+    padding: 10px 12px;
+  }
+
+  .workspace-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    overflow-x: auto;
+  }
+
+  .workspace-stage {
+    min-height: 475px;
+  }
+
+  .workspace-tabs {
+    padding-right: 10px;
+    padding-left: 10px;
+  }
+
+  .code-workspace {
+    display: block;
+  }
+
+  .file-explorer {
+    max-height: 190px;
+    overflow-y: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .editor-frame {
+    height: 530px;
+  }
+
+  .overview-grid,
+  .candidate-grid {
+    padding: 14px;
+  }
+
+  .overview-panel,
+  .activity-panel,
+  .terminal-panel,
+  .model-table-panel {
+    margin-right: 14px;
+    margin-left: 14px;
+  }
+
+  .form-row {
+    grid-template-columns: 1fr;
+  }
+
+  .system-summary {
+    grid-template-columns: 1fr;
+    text-align: center;
+  }
+
+  .system-orb {
+    margin: 0 auto;
+  }
+}
+
+@media (max-width: 480px) {
+  .hero {
+    padding-bottom: 325px;
+  }
+
+  .hero > canvas,
+  .hero .agent-scene,
+  .hero [data-agent-scene] {
+    height: 315px !important;
+  }
+
+  .hero-content h1 {
+    font-size: 2.55rem;
+  }
+
+  .prompt-composer textarea {
+    min-height: 125px;
+  }
+
+  .model-picker {
+    padding: 15px;
+  }
+
+  .workspace-stage {
+    min-height: 500px;
+  }
+
+  .stage-content {
+    padding: 25px 17px;
+  }
+
+  .workspace-stage > canvas,
+  .workspace-stage .agent-scene,
+  .workspace-stage [data-agent-scene] {
+    height: 62% !important;
+  }
+}
+
+/* =========================================================
+   Accessibility and reduced motion
+   ========================================================= */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+============================================================
+FILE: frontend\src\index.css
+============================================================
+
+:root {
+  font-family:
+    Inter,
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+
+  color: #eef2ff;
+  background: #070910;
+
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  --background: #070910;
+  --background-soft: #0b0e18;
+  --surface: rgba(15, 18, 31, 0.82);
+  --surface-strong: #111522;
+  --surface-hover: #171c2c;
+  --border: rgba(153, 165, 204, 0.16);
+  --border-bright: rgba(143, 114, 255, 0.46);
+
+  --text: #f5f6ff;
+  --text-soft: #b8bfd6;
+  --text-muted: #7d879f;
+
+  --primary: #8f72ff;
+  --primary-bright: #ad98ff;
+  --cyan: #42dfff;
+  --pink: #ff73c2;
+  --green: #45e6a1;
+  --orange: #ffb45e;
+  --danger: #ff5678;
+
+  --shadow:
+    0 24px 80px
+    rgba(0, 0, 0, 0.38);
+
+  --glow:
+    0 0 42px
+    rgba(143, 114, 255, 0.22);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-width: 320px;
+  min-height: 100%;
+  background: var(--background);
+  color-scheme: dark;
+}
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+  overflow-x: hidden;
+  background:
+    radial-gradient(
+      circle at 18% 8%,
+      rgba(66, 223, 255, 0.09),
+      transparent 28%
+    ),
+    radial-gradient(
+      circle at 82% 10%,
+      rgba(143, 114, 255, 0.15),
+      transparent 32%
+    ),
+    radial-gradient(
+      circle at 54% 82%,
+      rgba(255, 115, 194, 0.07),
+      transparent 32%
+    ),
+    var(--background);
+}
+
+body::before {
+  position: fixed;
+  z-index: -1;
+  inset: 0;
+  content: "";
+  pointer-events: none;
+  opacity: 0.22;
+  background-image:
+    linear-gradient(
+      rgba(255, 255, 255, 0.018) 1px,
+      transparent 1px
+    ),
+    linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.018) 1px,
+      transparent 1px
+    );
+  background-size: 42px 42px;
+  mask-image:
+    linear-gradient(
+      to bottom,
+      black,
+      transparent 86%
+    );
+}
+
+button,
+textarea,
+input,
+select {
+  font: inherit;
+}
+
+button,
+a {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button {
+  color: inherit;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+::selection {
+  color: #ffffff;
+  background:
+    rgba(143, 114, 255, 0.48);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: #090b13;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 2px solid #090b13;
+  border-radius: 999px;
+  background: #2a3043;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3b435d;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+.agent-scene {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.agent-scene canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+}
+
+.agent-scene-label,
+.forge-core-label {
+  min-width: 118px;
+  padding: 7px 10px;
+  border: 1px solid
+    rgba(155, 168, 218, 0.18);
+  border-radius: 10px;
+  color: var(--text-soft);
+  background:
+    rgba(7, 9, 16, 0.78);
+  box-shadow:
+    0 10px 24px
+    rgba(0, 0, 0, 0.28);
+  text-align: center;
+  backdrop-filter: blur(12px);
+  white-space: nowrap;
+  transition:
+    border-color 180ms ease,
+    color 180ms ease,
+    transform 180ms ease;
+}
+
+.agent-scene-label span,
+.forge-core-label span {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--text-muted);
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+}
+
+.agent-scene-label strong,
+.forge-core-label strong {
+  display: block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.agent-scene-label.is-active {
+  border-color:
+    rgba(143, 114, 255, 0.7);
+  color: #ffffff;
+  transform: translateY(-2px);
+}
+
+.agent-scene-label.is-complete {
+  border-color:
+    rgba(69, 230, 161, 0.55);
+  color: var(--green);
+}
+
+.agent-scene-label.is-failed {
+  border-color:
+    rgba(255, 86, 120, 0.7);
+  color: var(--danger);
+}
+
+.forge-core-label {
+  min-width: 105px;
+  border-color:
+    rgba(143, 114, 255, 0.46);
+}
+
+.forge-core-label strong {
+  color: var(--primary-bright);
+  letter-spacing: 0.12em;
+}
+
+@media (max-width: 760px) {
+  .agent-scene-label {
+    min-width: 88px;
+    padding: 5px 7px;
+  }
+
+  .agent-scene-label strong {
+    font-size: 8px;
+  }
+
+  .agent-scene-label span {
+    font-size: 7px;
+  }
+}
+
+@media (
+  prefers-reduced-motion:
+  reduce
+) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration:
+      0.01ms !important;
+    animation-iteration-count:
+      1 !important;
+    transition-duration:
+      0.01ms !important;
+  }
+}
+
+============================================================
+FILE: frontend\src\types.ts
+============================================================
+
+export type RequestedExecutionMode =
+  | "auto"
+  | "instant"
+  | "quick"
+  | "balanced"
+  | "full"
+  | "custom";
+
+export type ExecutionMode =
+  | "instant"
+  | "quick"
+  | "balanced"
+  | "full"
+  | "custom";
+
+export type JobStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed";
+
+export interface ProjectCreateRequest {
+  prompt: string;
+  execution_mode: RequestedExecutionMode;
+  selected_models: string[];
+  max_debug_attempts: number;
+  max_test_repair_attempts: number;
+}
+
+export interface ProjectCreateResponse {
+  job_id: string;
+  status: JobStatus;
+  message: string;
+}
+
+export interface GeneratedFile {
+  path: string;
+  content: string;
+  language: string;
+}
+
+export type ProjectFile =
+  GeneratedFile;
+
+export interface AgentEvent {
+  stage: string;
+  message: string;
+}
+
+export interface ModelCandidate {
+  model_id: string;
+  display_name: string;
+  provider: string;
+  role: string;
+  success: boolean;
+  duration_seconds: number;
+  validation_score: number;
+  validation_issues: string[];
+  files: GeneratedFile[];
+  error: string | null;
+}
+
+export interface AvailableModel {
+  model_id: string;
+  display_name: string;
+  provider: string;
+  tier: string;
+  primary_role: string;
+  installed: boolean;
+  priority: number;
+}
+
+export interface ModelListResponse {
+  models: AvailableModel[];
+  maximum_selected_models: number;
+}
+
+export interface ProjectStatus {
+  job_id: string;
+  prompt: string;
+  status: JobStatus;
+  current_stage: string;
+  current_message: string;
+  created_at: string | null;
+  updated_at: string | null;
+  success: boolean | null;
+  requested_execution_mode:
+    RequestedExecutionMode;
+  requested_models: string[];
+  execution_mode:
+    ExecutionMode | null;
+  selected_model: string | null;
+  selected_model_name: string | null;
+  routing_reason: string | null;
+  selection_reason: string | null;
+  participating_models: string[];
+  candidates: ModelCandidate[];
+  model_candidates: ModelCandidate[];
+  project_directory: string | null;
+  debugger_attempts: number;
+  test_repair_attempts: number;
+  implementation_steps: string[];
+  files: GeneratedFile[];
+  events: AgentEvent[];
+  execution_stdout: string;
+  execution_stderr: string;
+  download_available: boolean;
+  download_url: string | null;
+  error: string | null;
+}
+
+export type ReadinessStatus =
+  | "ready"
+  | "warning"
+  | "error";
+
+export interface ReadinessCheck {
+  name: string;
+  status: ReadinessStatus;
+  required: boolean;
+  message: string;
+  details: Record<string, unknown>;
+}
+
+export interface SystemReadiness {
+  ready: boolean;
+  status: "ready" | "not_ready";
+  checked_at: string;
+  error_count: number;
+  warning_count: number;
+  installed_model_count: number;
+  installed_models: string[];
+  checks: ReadinessCheck[];
+}
+
+export interface QualityIssue {
+  severity?: string;
+  category?: string;
+  file?: string;
+  line?: number;
+  message?: string;
+  recommendation?: string;
+  [key: string]: unknown;
+}
+
+export interface ProjectQuality {
+  job_id: string;
+  status: string | null;
+  selected_model: string | null;
+  selected_model_name: string | null;
+  score: number;
+  grade: string;
+  issues?: QualityIssue[];
+  recommendations?: string[];
+  metrics?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface ProjectDocumentation {
+  job_id: string;
+  status: string | null;
+  success: boolean | null;
+  download_url: string;
+  filename: string;
+  project_title: string;
+  generated_at: string;
+  languages: string[];
+  file_count: number;
+  quality_score: number | null;
+  quality_grade: string | null;
+  content: string;
+}
+
+export interface ModelPerformance {
+  model_id: string;
+  display_name: string;
+  selected_projects: number;
+  successful_projects: number;
+  failed_projects: number;
+  selected_success_rate: number;
+  average_debugger_attempts: number;
+  average_test_repair_attempts: number;
+  candidate_runs: number;
+  valid_candidates: number;
+  invalid_candidates: number;
+  candidate_validity_rate: number;
+  average_candidate_duration_seconds: number;
+  average_validation_score: number;
+}
+
+export interface AnalyticsSummary {
+  generated_at: string;
+  total_projects: number;
+  terminal_projects: number;
+  successful_projects: number;
+  failed_projects: number;
+  success_rate_percent: number;
+  verified_test_pass_rate_percent: number;
+  status_counts: Record<string, number>;
+  average_duration_seconds: number;
+  total_debugger_attempts: number;
+  total_test_repair_attempts: number;
+  projects_requiring_correction: number;
+  successful_corrections: number;
+  self_correction_success_rate_percent: number;
+  execution_mode_usage: Record<string, number>;
+  failure_types: Record<string, number>;
+  model_performance: ModelPerformance[];
+  metric_notes: Record<string, string>;
+}
+
+export interface ExperimentRunResult {
+  job_id: string;
+  status: string;
+  success: boolean;
+  selected_model: string | null;
+  selected_model_name: string | null;
+  execution_mode: ExecutionMode | null;
+  participating_models: string[];
+  candidate_count: number;
+  successful_candidate_count: number;
+  debugger_attempts: number;
+  test_repair_attempts: number;
+  measured_duration_seconds: number;
+  stored_duration_seconds: number | null;
+  execution_stdout: string;
+  execution_stderr: string;
+  error: string | null;
+  download_url: string | null;
+}
+
+export interface ExperimentComparison {
+  winner: string;
+  baseline_success: boolean;
+  proposed_success: boolean;
+  success_difference: number;
+  baseline_duration_seconds: number;
+  proposed_duration_seconds: number;
+  seconds_saved_by_proposed: number;
+  proposed_duration_change_percent: number;
+  baseline_total_repairs: number;
+  proposed_total_repairs: number;
+  repairs_saved_by_proposed: number;
+  baseline_model_count: number;
+  proposed_model_count: number;
+  conclusion: string;
+  research_note: string;
+}
+
+export interface Experiment {
+  experiment_id: string;
+  prompt: string;
+  status: JobStatus;
+  comparison_completed: boolean;
+  current_stage: string;
+  current_message: string;
+  baseline_model: string;
+  proposed_mode:
+    | "auto"
+    | "quick"
+    | "balanced"
+    | "full";
+  max_debug_attempts: number;
+  max_test_repair_attempts: number;
+  baseline_job_id: string | null;
+  proposed_job_id: string | null;
+  baseline_result:
+    ExperimentRunResult | null;
+  proposed_result:
+    ExperimentRunResult | null;
+  comparison:
+    ExperimentComparison | null;
+  events: AgentEvent[];
+  error: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ExperimentCreateRequest {
+  prompt: string;
+  baseline_model: string;
+  proposed_mode:
+    | "auto"
+    | "quick"
+    | "balanced"
+    | "full";
+  max_debug_attempts: number;
+  max_test_repair_attempts: number;
+}
+
+export interface ExperimentCreateResponse {
+  experiment_id: string;
+  status: JobStatus;
+  message: string;
+}
+
+export type ExportKind =
+  | "projects"
+  | "experiments"
+  | "models"
+  | "research";
+
+============================================================
+FILE: frontend\src\api.ts
+============================================================
+
+import type {
+  AnalyticsSummary,
+  Experiment,
+  ExperimentCreateRequest,
+  ExperimentCreateResponse,
+  ExportKind,
+  ModelListResponse,
+  ProjectCreateRequest,
+  ProjectCreateResponse,
+  ProjectDocumentation,
+  ProjectQuality,
+  ProjectStatus,
+  RequestedExecutionMode,
+  SystemReadiness,
+} from "./types";
+
+
+const API_BASE_URL =
+  import.meta.env
+    .VITE_API_BASE_URL
+    ?.trim() ||
+  "http://127.0.0.1:8000";
+
+
+type UnknownObject =
+  Record<string, unknown>;
+
+
+function isObject(
+  value: unknown,
+): value is UnknownObject {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
+
+
+async function readErrorMessage(
+  response: Response,
+): Promise<string> {
+  try {
+    const data: unknown =
+      await response.json();
+
+    if (!isObject(data)) {
+      return (
+        `Request failed with status ` +
+        `${response.status}.`
+      );
+    }
+
+    if (
+      typeof data.detail ===
+      "string"
+    ) {
+      return data.detail;
+    }
+
+    if (
+      Array.isArray(data.detail)
+    ) {
+      return data.detail
+        .map((item) => {
+          if (
+            isObject(item) &&
+            typeof item.msg ===
+              "string"
+          ) {
+            return item.msg;
+          }
+
+          return "Validation error";
+        })
+        .join(", ");
+    }
+
+    if (
+      typeof data.message ===
+      "string"
+    ) {
+      return data.message;
+    }
+
+    if (
+      typeof data.error ===
+      "string"
+    ) {
+      return data.error;
+    }
+  } catch {
+    // Response was not JSON.
+  }
+
+  return (
+    `Request failed with status ` +
+    `${response.status}.`
+  );
+}
+
+
+async function requestJson<T>(
+  path: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const response = await fetch(
+    `${API_BASE_URL}${path}`,
+    {
+      ...options,
+      cache: "no-store",
+      headers: {
+        Accept: "application/json",
+        ...options.headers,
+      },
+    },
+  );
+
+  if (!response.ok) {
+    throw new Error(
+      await readErrorMessage(
+        response,
+      ),
+    );
+  }
+
+  return (
+    await response.json()
+  ) as T;
+}
+
+
+function normalizeProject(
+  project: ProjectStatus,
+): ProjectStatus {
+  const candidates =
+    project.model_candidates ??
+    project.candidates ??
+    [];
+
+  return {
+    ...project,
+    prompt: project.prompt ?? "",
+    current_stage:
+      project.current_stage ??
+      "queued",
+    current_message:
+      project.current_message ??
+      "Waiting for agents...",
+    requested_models:
+      project.requested_models ?? [],
+    participating_models:
+      project.participating_models ?? [],
+    candidates,
+    model_candidates: candidates,
+    implementation_steps:
+      project.implementation_steps ?? [],
+    files: project.files ?? [],
+    events: project.events ?? [],
+    execution_stdout:
+      project.execution_stdout ?? "",
+    execution_stderr:
+      project.execution_stderr ?? "",
+    debugger_attempts:
+      project.debugger_attempts ?? 0,
+    test_repair_attempts:
+      project.test_repair_attempts ?? 0,
+    download_available:
+      project.download_available ??
+      project.success === true,
+  };
+}
+
+
+async function downloadResponse(
+  path: string,
+  filename: string,
+): Promise<void> {
+  const response = await fetch(
+    `${API_BASE_URL}${path}`,
+    {
+      method: "GET",
+    },
+  );
+
+  if (!response.ok) {
+    throw new Error(
+      await readErrorMessage(
+        response,
+      ),
+    );
+  }
+
+  const blob =
+    await response.blob();
+
+  const objectUrl =
+    URL.createObjectURL(blob);
+
+  const link =
+    document.createElement("a");
+
+  link.href = objectUrl;
+  link.download = filename;
+
+  document.body.appendChild(
+    link,
+  );
+
+  link.click();
+  link.remove();
+
+  URL.revokeObjectURL(
+    objectUrl,
+  );
+}
+
+
+export function getApiBaseUrl():
+string {
+  return API_BASE_URL;
+}
+
+
+export async function checkApiHealth():
+Promise<boolean> {
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/api/health`,
+      {
+        method: "GET",
+        cache: "no-store",
+      },
+    );
+
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+
+export async function getSystemReadiness():
+Promise<SystemReadiness> {
+  return requestJson<SystemReadiness>(
+    "/api/system/readiness",
+  );
+}
+
+
+export async function getAvailableModels():
+Promise<ModelListResponse> {
+  return requestJson<ModelListResponse>(
+    "/api/models",
+  );
+}
+
+
+export async function createProject(
+  prompt: string,
+  executionMode:
+    RequestedExecutionMode =
+      "auto",
+  maxDebugAttempts = 2,
+  maxTestRepairAttempts = 3,
+  selectedModels: string[] = [],
+): Promise<ProjectCreateResponse> {
+  const cleanPrompt =
+    prompt.trim();
+
+  if (!cleanPrompt) {
+    throw new Error(
+      "Please enter a project requirement.",
+    );
+  }
+
+  const uniqueModels = [
+    ...new Set(
+      selectedModels
+        .map((model) =>
+          model.trim(),
+        )
+        .filter(Boolean),
+    ),
+  ];
+
+  if (
+    executionMode === "custom" &&
+    uniqueModels.length === 0
+  ) {
+    throw new Error(
+      "Select at least one model " +
+      "for Custom mode.",
+    );
+  }
+
+  if (
+    uniqueModels.length > 4
+  ) {
+    throw new Error(
+      "A maximum of four models " +
+      "can be selected.",
+    );
+  }
+
+  const body:
+    ProjectCreateRequest = {
+      prompt: cleanPrompt,
+      execution_mode:
+        executionMode,
+      selected_models:
+        uniqueModels,
+      max_debug_attempts:
+        maxDebugAttempts,
+      max_test_repair_attempts:
+        maxTestRepairAttempts,
+    };
+
+  return requestJson<
+    ProjectCreateResponse
+  >(
+    "/api/projects",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type":
+          "application/json",
+      },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+
+export async function getProjectStatus(
+  jobId: string,
+): Promise<ProjectStatus> {
+  const cleanJobId =
+    jobId.trim();
+
+  if (!cleanJobId) {
+    throw new Error(
+      "A project job ID is required.",
+    );
+  }
+
+  const project =
+    await requestJson<ProjectStatus>(
+      "/api/projects/" +
+      encodeURIComponent(
+        cleanJobId,
+      ),
+    );
+
+  return normalizeProject(
+    project,
+  );
+}
+
+
+export async function getProjectHistory():
+Promise<ProjectStatus[]> {
+  const projects =
+    await requestJson<
+      ProjectStatus[]
+    >(
+      "/api/projects",
+    );
+
+  return projects.map(
+    normalizeProject,
+  );
+}
+
+
+export function getProjectDownloadUrl(
+  jobId: string,
+): string {
+  return (
+    `${API_BASE_URL}/api/projects/` +
+    `${encodeURIComponent(jobId)}` +
+    "/download"
+  );
+}
+
+
+export async function downloadProject(
+  jobId: string,
+): Promise<void> {
+  await downloadResponse(
+    "/api/projects/" +
+      encodeURIComponent(jobId) +
+      "/download",
+    "forge-agent-project-" +
+      jobId.slice(0, 8) +
+      ".zip",
+  );
+}
+
+
+export async function getProjectQuality(
+  jobId: string,
+): Promise<ProjectQuality> {
+  return requestJson<ProjectQuality>(
+    "/api/projects/" +
+      encodeURIComponent(jobId) +
+      "/quality",
+  );
+}
+
+
+export async function getProjectDocumentation(
+  jobId: string,
+): Promise<ProjectDocumentation> {
+  return requestJson<
+    ProjectDocumentation
+  >(
+    "/api/projects/" +
+      encodeURIComponent(jobId) +
+      "/documentation",
+  );
+}
+
+
+export async function downloadProjectDocumentation(
+  jobId: string,
+): Promise<void> {
+  await downloadResponse(
+    "/api/projects/" +
+      encodeURIComponent(jobId) +
+      "/documentation/download",
+    "README.md",
+  );
+}
+
+
+export async function getAnalyticsSummary():
+Promise<AnalyticsSummary> {
+  return requestJson<
+    AnalyticsSummary
+  >(
+    "/api/analytics/summary",
+  );
+}
+
+
+export async function createExperiment(
+  request:
+    ExperimentCreateRequest,
+): Promise<ExperimentCreateResponse> {
+  return requestJson<
+    ExperimentCreateResponse
+  >(
+    "/api/experiments",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type":
+          "application/json",
+      },
+      body: JSON.stringify(
+        request,
+      ),
+    },
+  );
+}
+
+
+export async function getExperiment(
+  experimentId: string,
+): Promise<Experiment> {
+  return requestJson<Experiment>(
+    "/api/experiments/" +
+      encodeURIComponent(
+        experimentId,
+      ),
+  );
+}
+
+
+export async function getExperiments():
+Promise<Experiment[]> {
+  return requestJson<Experiment[]>(
+    "/api/experiments",
+  );
+}
+
+
+export function getExportUrl(
+  kind: ExportKind,
+): string {
+  const paths:
+    Record<ExportKind, string> = {
+      projects:
+        "/api/exports/projects.csv",
+      experiments:
+        "/api/exports/experiments.csv",
+      models:
+        "/api/exports/models.csv",
+      research:
+        "/api/exports/research-data.json",
+    };
+
+  return (
+    API_BASE_URL +
+    paths[kind]
+  );
+}
+
+
+export async function downloadExport(
+  kind: ExportKind,
+): Promise<void> {
+  const settings:
+    Record<
+      ExportKind,
+      {
+        path: string;
+        filename: string;
+      }
+    > = {
+      projects: {
+        path:
+          "/api/exports/projects.csv",
+        filename:
+          "forge-agent-projects.csv",
+      },
+      experiments: {
+        path:
+          "/api/exports/experiments.csv",
+        filename:
+          "forge-agent-experiments.csv",
+      },
+      models: {
+        path:
+          "/api/exports/models.csv",
+        filename:
+          "forge-agent-model-performance.csv",
+      },
+      research: {
+        path:
+          "/api/exports/research-data.json",
+        filename:
+          "forge-agent-research-data.json",
+      },
+    };
+
+  const selected =
+    settings[kind];
+
+  await downloadResponse(
+    selected.path,
+    selected.filename,
+  );
+}
+
+============================================================
+FILE: frontend\src\notifications.ts
+============================================================
+
+let audioContext: AudioContext | null = null;
+
+type WebkitWindow = Window & {
+  webkitAudioContext?: typeof AudioContext;
+};
+
+type ProjectNotification = {
+  jobId: string;
+  success: boolean;
+  selectedModel?: string | null;
+  error?: string | null;
+};
+
+const notifiedJobs = new Set<string>();
+
+
+function getAudioContext(): AudioContext | null {
+  if (audioContext) {
+    return audioContext;
+  }
+
+  const AudioContextClass =
+    window.AudioContext ??
+    (window as WebkitWindow).webkitAudioContext;
+
+  if (!AudioContextClass) {
+    return null;
+  }
+
+  audioContext = new AudioContextClass();
+
+  return audioContext;
+}
+
+
+export function prepareNotifications(): void {
+  const context = getAudioContext();
+
+  if (
+    context &&
+    context.state === "suspended"
+  ) {
+    void context.resume();
+  }
+
+  if (
+    "Notification" in window &&
+    Notification.permission === "default"
+  ) {
+    void Notification.requestPermission();
+  }
+}
+
+
+function playTone(
+  frequency: number,
+  startTime: number,
+  duration: number,
+): void {
+  const context = getAudioContext();
+
+  if (!context) {
+    return;
+  }
+
+  const oscillator =
+    context.createOscillator();
+
+  const gain =
+    context.createGain();
+
+  oscillator.type = "sine";
+  oscillator.frequency.value = frequency;
+
+  gain.gain.setValueAtTime(
+    0.0001,
+    startTime,
+  );
+
+  gain.gain.exponentialRampToValueAtTime(
+    0.18,
+    startTime + 0.02,
+  );
+
+  gain.gain.exponentialRampToValueAtTime(
+    0.0001,
+    startTime + duration,
+  );
+
+  oscillator.connect(gain);
+  gain.connect(context.destination);
+
+  oscillator.start(startTime);
+  oscillator.stop(
+    startTime + duration,
+  );
+}
+
+
+function playSuccessSound(): void {
+  const context = getAudioContext();
+
+  if (!context) {
+    return;
+  }
+
+  if (context.state === "suspended") {
+    void context.resume();
+  }
+
+  const start =
+    context.currentTime + 0.05;
+
+  playTone(523.25, start, 0.16);
+  playTone(659.25, start + 0.17, 0.16);
+  playTone(783.99, start + 0.34, 0.28);
+}
+
+
+function playFailureSound(): void {
+  const context = getAudioContext();
+
+  if (!context) {
+    return;
+  }
+
+  if (context.state === "suspended") {
+    void context.resume();
+  }
+
+  const start =
+    context.currentTime + 0.05;
+
+  playTone(392, start, 0.22);
+  playTone(293.66, start + 0.23, 0.32);
+}
+
+
+function showSystemNotification(
+  title: string,
+  message: string,
+): void {
+  if (!("Notification" in window)) {
+    return;
+  }
+
+  if (
+    Notification.permission !== "granted"
+  ) {
+    return;
+  }
+
+  const notification =
+    new Notification(title, {
+      body: message,
+      icon: "/vite.svg",
+      tag: "forge-agent-result",
+      requireInteraction: false,
+    });
+
+  notification.onclick = () => {
+    window.focus();
+    notification.close();
+  };
+}
+
+
+export function notifyProjectFinished(
+  project: ProjectNotification,
+): void {
+  if (notifiedJobs.has(project.jobId)) {
+    return;
+  }
+
+  notifiedJobs.add(project.jobId);
+
+  if (project.success) {
+    playSuccessSound();
+
+    showSystemNotification(
+      "ForgeAgent completed",
+      project.selectedModel
+        ? (
+            "Your project passed validation using " +
+            `${project.selectedModel}.`
+          )
+        : (
+            "Your project was generated and " +
+            "verified successfully."
+          ),
+    );
+
+    return;
+  }
+
+  playFailureSound();
+
+  showSystemNotification(
+    "ForgeAgent needs attention",
+    project.error ||
+      "Project generation did not complete successfully.",
+  );
+}
+
+============================================================
+FILE: frontend\src\components\AgentScene.tsx
+============================================================
+
+import {
+  Canvas,
+  useFrame,
+} from "@react-three/fiber";
+
+import {
+  Float,
+  Html,
+  Line,
+  OrbitControls,
+  Sparkles,
+} from "@react-three/drei";
+
+import {
+  useMemo,
+  useRef,
+} from "react";
+
+import * as THREE from "three";
+
+
+interface AgentSceneProps {
+  activeStage: string;
+  completed: boolean;
+  failed: boolean;
+}
+
+
+interface NodeDefinition {
+  name: string;
+  shortName: string;
+  color: string;
+  position: [
+    number,
+    number,
+    number,
+  ];
+  stages: string[];
+}
+
+
+interface AgentNodeProps {
+  definition: NodeDefinition;
+  index: number;
+  state:
+    | "idle"
+    | "active"
+    | "complete"
+    | "failed";
+}
+
+
+const NODES: NodeDefinition[] = [
+  {
+    name: "Requirement Agent",
+    shortName: "ANALYZE",
+    color: "#35d5ff",
+    position: [-3.25, 0.7, 0],
+    stages: [
+      "requirement_analysis",
+    ],
+  },
+  {
+    name: "Model Router",
+    shortName: "ROUTE",
+    color: "#8c7cff",
+    position: [-1.65, 1.85, 0.35],
+    stages: [
+      "model_routing",
+      "model_validation",
+      "model_validation_passed",
+      "execution_mode_selected",
+      "model_roster",
+      "lead_model_selected",
+    ],
+  },
+  {
+    name: "Coding Ensemble",
+    shortName: "BUILD",
+    color: "#c26dff",
+    position: [0, 0.15, 1],
+    stages: [
+      "planning",
+      "parallel_generation",
+      "candidate_completed",
+      "candidate_failed",
+      "candidate_selected",
+      "code_saved",
+    ],
+  },
+  {
+    name: "Testing Agent",
+    shortName: "TEST",
+    color: "#ff75bd",
+    position: [1.65, 1.85, 0.35],
+    stages: [
+      "test_generation",
+      "tests_saved",
+      "test_failure_classified",
+      "test_repairing",
+      "tests_repaired",
+    ],
+  },
+  {
+    name: "Secure Verifier",
+    shortName: "VERIFY",
+    color: "#45e6a1",
+    position: [3.25, 0.7, 0],
+    stages: [
+      "static_validation",
+      "static_validation_passed",
+      "docker_execution",
+      "source_failure_classified",
+      "debugging",
+      "correction_applied",
+      "completed",
+      "pipeline_error",
+      "backend_error",
+      "tests_failed",
+    ],
+  },
+];
+
+
+function nodeColor(
+  definition: NodeDefinition,
+  state:
+    | "idle"
+    | "active"
+    | "complete"
+    | "failed",
+): string {
+  if (state === "failed") {
+    return "#ff5678";
+  }
+
+  if (state === "complete") {
+    return "#45e6a1";
+  }
+
+  if (state === "active") {
+    return definition.color;
+  }
+
+  return "#3b4764";
+}
+
+
+function AgentNode({
+  definition,
+  index,
+  state,
+}: AgentNodeProps) {
+  const group =
+    useRef<THREE.Group>(null);
+
+  const core =
+    useRef<THREE.Mesh>(null);
+
+  const ring =
+    useRef<THREE.Mesh>(null);
+
+  const isActive =
+    state === "active" ||
+    state === "failed";
+
+  const color = nodeColor(
+    definition,
+    state,
+  );
+
+  useFrame(
+    (
+      frameState,
+      delta,
+    ) => {
+      const elapsed =
+        frameState.clock
+          .elapsedTime;
+
+      if (group.current) {
+        group.current.position.y =
+          definition.position[1] +
+          Math.sin(
+            elapsed * 1.25 +
+              index,
+          ) *
+            0.08;
+      }
+
+      if (core.current) {
+        core.current.rotation.x +=
+          delta *
+          (isActive ? 0.8 : 0.3);
+
+        core.current.rotation.y +=
+          delta *
+          (isActive ? 1 : 0.4);
+
+        const scale =
+          1 +
+          Math.sin(
+            elapsed *
+              (isActive ? 4 : 2) +
+              index,
+          ) *
+            (isActive
+              ? 0.11
+              : 0.035);
+
+        core.current.scale.setScalar(
+          scale,
+        );
+      }
+
+      if (ring.current) {
+        ring.current.rotation.z +=
+          delta *
+          (isActive ? 1.4 : 0.35);
+      }
+    },
+  );
+
+  return (
+    <Float
+      speed={isActive ? 2.4 : 1}
+      floatIntensity={
+        isActive ? 0.32 : 0.12
+      }
+      rotationIntensity={0.08}
+    >
+      <group
+        ref={group}
+        position={
+          definition.position
+        }
+      >
+        <mesh ref={core}>
+          <icosahedronGeometry
+            args={[0.42, 2]}
+          />
+
+          <meshStandardMaterial
+            color={color}
+            emissive={color}
+            emissiveIntensity={
+              isActive ? 2.4 : 0.75
+            }
+            metalness={0.82}
+            roughness={0.16}
+          />
+        </mesh>
+
+        <mesh
+          ref={ring}
+          rotation={[
+            Math.PI / 2,
+            0,
+            index * 0.32,
+          ]}
+        >
+          <torusGeometry
+            args={[
+              0.67,
+              0.018,
+              10,
+              72,
+            ]}
+          />
+
+          <meshBasicMaterial
+            color={color}
+            transparent
+            opacity={
+              isActive ? 0.9 : 0.28
+            }
+          />
+        </mesh>
+
+        <mesh>
+          <sphereGeometry
+            args={[0.58, 20, 20]}
+          />
+
+          <meshBasicMaterial
+            color={color}
+            transparent
+            opacity={
+              isActive ? 0.1 : 0.025
+            }
+          />
+        </mesh>
+
+        {isActive && (
+          <pointLight
+            color={color}
+            intensity={18}
+            distance={4}
+            decay={2}
+          />
+        )}
+
+        <Html
+          center
+          position={[0, -0.82, 0]}
+          distanceFactor={7.5}
+          style={{
+            pointerEvents: "none",
+          }}
+        >
+          <div
+            className={
+              "agent-scene-label " +
+              `is-${state}`
+            }
+          >
+            <span>
+              {definition.shortName}
+            </span>
+
+            <strong>
+              {definition.name}
+            </strong>
+          </div>
+        </Html>
+      </group>
+    </Float>
+  );
+}
+
+
+function ForgeCore({
+  completed,
+  failed,
+  active,
+}: {
+  completed: boolean;
+  failed: boolean;
+  active: boolean;
+}) {
+  const group =
+    useRef<THREE.Group>(null);
+
+  const core =
+    useRef<THREE.Mesh>(null);
+
+  const shell =
+    useRef<THREE.Mesh>(null);
+
+  const ringOne =
+    useRef<THREE.Mesh>(null);
+
+  const ringTwo =
+    useRef<THREE.Mesh>(null);
+
+  useFrame(
+    (
+      state,
+      delta,
+    ) => {
+      const elapsed =
+        state.clock.elapsedTime;
+
+      if (group.current) {
+        group.current.position.y =
+          -0.95 +
+          Math.sin(
+            elapsed * 0.75,
+          ) *
+            0.08;
+      }
+
+      if (core.current) {
+        core.current.rotation.x +=
+          delta * 0.25;
+
+        core.current.rotation.y +=
+          delta * 0.42;
+
+        core.current.scale.setScalar(
+          1 +
+            Math.sin(
+              elapsed * 2.7,
+            ) *
+              (active
+                ? 0.08
+                : 0.035),
+        );
+      }
+
+      if (shell.current) {
+        shell.current.rotation.x -=
+          delta * 0.13;
+
+        shell.current.rotation.z +=
+          delta * 0.18;
+      }
+
+      if (ringOne.current) {
+        ringOne.current.rotation.z +=
+          delta * 0.65;
+      }
+
+      if (ringTwo.current) {
+        ringTwo.current.rotation.z -=
+          delta * 0.42;
+      }
+    },
+  );
+
+  const color = failed
+    ? "#ff5678"
+    : completed
+      ? "#45e6a1"
+      : "#8f72ff";
+
+  const status = failed
+    ? "RECOVERY"
+    : completed
+      ? "VERIFIED"
+      : active
+        ? "PROCESSING"
+        : "STANDBY";
+
+  return (
+    <group
+      ref={group}
+      position={[0, -0.95, 0.65]}
+    >
+      <mesh ref={core}>
+        <icosahedronGeometry
+          args={[0.68, 3]}
+        />
+
+        <meshStandardMaterial
+          color={color}
+          emissive={color}
+          emissiveIntensity={
+            active ? 2.2 : 1.1
+          }
+          metalness={0.86}
+          roughness={0.12}
+        />
+      </mesh>
+
+      <mesh ref={shell}>
+        <icosahedronGeometry
+          args={[0.92, 2]}
+        />
+
+        <meshBasicMaterial
+          color="#b69aff"
+          wireframe
+          transparent
+          opacity={0.22}
+        />
+      </mesh>
+
+      <mesh
+        ref={ringOne}
+        rotation={[
+          Math.PI / 2,
+          0,
+          0,
+        ]}
+      >
+        <torusGeometry
+          args={[
+            1.18,
+            0.018,
+            10,
+            100,
+          ]}
+        />
+
+        <meshBasicMaterial
+          color="#46dcff"
+          transparent
+          opacity={0.62}
+        />
+      </mesh>
+
+      <mesh
+        ref={ringTwo}
+        rotation={[
+          Math.PI / 2.7,
+          Math.PI / 4,
+          0,
+        ]}
+      >
+        <torusGeometry
+          args={[
+            1.48,
+            0.012,
+            8,
+            100,
+          ]}
+        />
+
+        <meshBasicMaterial
+          color="#ff73c2"
+          transparent
+          opacity={0.36}
+        />
+      </mesh>
+
+      <pointLight
+        color={color}
+        intensity={28}
+        distance={7}
+        decay={2}
+      />
+
+      <Html
+        center
+        position={[0, -1.3, 0]}
+        distanceFactor={7.5}
+        style={{
+          pointerEvents: "none",
+        }}
+      >
+        <div className="forge-core-label">
+          <span>FORGE CORE</span>
+          <strong>{status}</strong>
+        </div>
+      </Html>
+    </group>
+  );
+}
+
+
+function DataOrb({
+  index,
+  active,
+}: {
+  index: number;
+  active: boolean;
+}) {
+  const mesh =
+    useRef<THREE.Mesh>(null);
+
+  useFrame((state) => {
+    if (!mesh.current) {
+      return;
+    }
+
+    const elapsed =
+      state.clock.elapsedTime;
+
+    const radius =
+      2.05 + index * 0.13;
+
+    const speed =
+      0.32 + index * 0.035;
+
+    const angle =
+      elapsed * speed +
+      index * 1.4;
+
+    mesh.current.position.set(
+      Math.cos(angle) * radius,
+      -0.9 +
+        Math.sin(
+          angle * 1.7,
+        ) *
+          0.38,
+      0.7 +
+        Math.sin(angle) *
+          0.7,
+    );
+  });
+
+  return (
+    <mesh ref={mesh}>
+      <sphereGeometry
+        args={[
+          active ? 0.055 : 0.035,
+          10,
+          10,
+        ]}
+      />
+
+      <meshBasicMaterial
+        color={
+          index % 2 === 0
+            ? "#52e0ff"
+            : "#c583ff"
+        }
+        transparent
+        opacity={
+          active ? 0.9 : 0.4
+        }
+      />
+    </mesh>
+  );
+}
+
+
+function SceneContent({
+  activeStage,
+  completed,
+  failed,
+}: AgentSceneProps) {
+  const activeIndex =
+    useMemo(
+      () =>
+        NODES.findIndex(
+          (node) =>
+            node.stages.includes(
+              activeStage,
+            ),
+        ),
+      [activeStage],
+    );
+
+  const nodeStates =
+    useMemo(
+      () =>
+        NODES.map(
+          (
+            _node,
+            index,
+          ):
+            | "idle"
+            | "active"
+            | "complete"
+            | "failed" => {
+            if (completed) {
+              return "complete";
+            }
+
+            if (
+              failed &&
+              (
+                index === activeIndex ||
+                activeIndex < 0
+              )
+            ) {
+              return "failed";
+            }
+
+            if (index === activeIndex) {
+              return "active";
+            }
+
+            if (
+              activeIndex >= 0 &&
+              index < activeIndex
+            ) {
+              return "complete";
+            }
+
+            return "idle";
+          },
+        ),
+      [
+        activeIndex,
+        completed,
+        failed,
+      ],
+    );
+
+  const active =
+    activeIndex >= 0 &&
+    !completed &&
+    !failed;
+
+  return (
+    <>
+      <ambientLight
+        intensity={0.35}
+      />
+
+      <directionalLight
+        position={[2, 5, 5]}
+        intensity={1.7}
+        color="#cad5ff"
+      />
+
+      <Sparkles
+        count={90}
+        scale={[9, 5, 4]}
+        size={1.25}
+        speed={0.28}
+        color="#9d8cff"
+        opacity={0.45}
+      />
+
+      {NODES.slice(
+        0,
+        -1,
+      ).map(
+        (
+          definition,
+          index,
+        ) => {
+          const next =
+            NODES[index + 1];
+
+          const lineActive =
+            completed ||
+            (
+              activeIndex > index
+            );
+
+          return (
+            <Line
+              key={
+                definition.shortName
+              }
+              points={[
+                definition.position,
+                next.position,
+              ]}
+              color={
+                lineActive
+                  ? "#56dfff"
+                  : "#38435e"
+              }
+              lineWidth={
+                lineActive ? 1.4 : 0.7
+              }
+              transparent
+              opacity={
+                lineActive ? 0.8 : 0.25
+              }
+            />
+          );
+        },
+      )}
+
+      {NODES.map(
+        (
+          definition,
+          index,
+        ) => (
+          <AgentNode
+            key={
+              definition.shortName
+            }
+            definition={
+              definition
+            }
+            index={index}
+            state={
+              nodeStates[index]
+            }
+          />
+        ),
+      )}
+
+      <ForgeCore
+        completed={completed}
+        failed={failed}
+        active={active}
+      />
+
+      {Array.from(
+        {
+          length: 7,
+        },
+        (
+          _value,
+          index,
+        ) => (
+          <DataOrb
+            key={index}
+            index={index}
+            active={active}
+          />
+        ),
+      )}
+
+      <OrbitControls
+        enablePan={false}
+        enableZoom={false}
+        minPolarAngle={
+          Math.PI / 2.7
+        }
+        maxPolarAngle={
+          Math.PI / 1.85
+        }
+        autoRotate={!active}
+        autoRotateSpeed={0.22}
+      />
+    </>
+  );
+}
+
+
+export default function AgentScene(
+  props: AgentSceneProps,
+) {
+  return (
+    <div
+      className="agent-scene"
+      aria-hidden="true"
+    >
+      <Canvas
+        dpr={[1, 1.5]}
+        camera={{
+          position: [
+            0,
+            1.15,
+            8.1,
+          ],
+          fov: 43,
+        }}
+        gl={{
+          antialias: true,
+          alpha: true,
+          powerPreference:
+            "high-performance",
+        }}
+      >
+        <SceneContent
+          {...props}
+        />
+      </Canvas>
+    </div>
+  );
+}

@@ -1,0 +1,273 @@
+:root {
+  font-family:
+    Inter,
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+
+  color: #eef2ff;
+  background: #070910;
+
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  --background: #070910;
+  --background-soft: #0b0e18;
+  --surface: rgba(15, 18, 31, 0.82);
+  --surface-strong: #111522;
+  --surface-hover: #171c2c;
+  --border: rgba(153, 165, 204, 0.16);
+  --border-bright: rgba(143, 114, 255, 0.46);
+
+  --text: #f5f6ff;
+  --text-soft: #b8bfd6;
+  --text-muted: #7d879f;
+
+  --primary: #8f72ff;
+  --primary-bright: #ad98ff;
+  --cyan: #42dfff;
+  --pink: #ff73c2;
+  --green: #45e6a1;
+  --orange: #ffb45e;
+  --danger: #ff5678;
+
+  --shadow:
+    0 24px 80px
+    rgba(0, 0, 0, 0.38);
+
+  --glow:
+    0 0 42px
+    rgba(143, 114, 255, 0.22);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-width: 320px;
+  min-height: 100%;
+  background: var(--background);
+  color-scheme: dark;
+}
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+  overflow-x: hidden;
+  background:
+    radial-gradient(
+      circle at 18% 8%,
+      rgba(66, 223, 255, 0.09),
+      transparent 28%
+    ),
+    radial-gradient(
+      circle at 82% 10%,
+      rgba(143, 114, 255, 0.15),
+      transparent 32%
+    ),
+    radial-gradient(
+      circle at 54% 82%,
+      rgba(255, 115, 194, 0.07),
+      transparent 32%
+    ),
+    var(--background);
+}
+
+body::before {
+  position: fixed;
+  z-index: -1;
+  inset: 0;
+  content: "";
+  pointer-events: none;
+  opacity: 0.22;
+  background-image:
+    linear-gradient(
+      rgba(255, 255, 255, 0.018) 1px,
+      transparent 1px
+    ),
+    linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.018) 1px,
+      transparent 1px
+    );
+  background-size: 42px 42px;
+  mask-image:
+    linear-gradient(
+      to bottom,
+      black,
+      transparent 86%
+    );
+}
+
+button,
+textarea,
+input,
+select {
+  font: inherit;
+}
+
+button,
+a {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button {
+  color: inherit;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+::selection {
+  color: #ffffff;
+  background:
+    rgba(143, 114, 255, 0.48);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: #090b13;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 2px solid #090b13;
+  border-radius: 999px;
+  background: #2a3043;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3b435d;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+.agent-scene {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.agent-scene canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+}
+
+.agent-scene-label,
+.forge-core-label {
+  min-width: 118px;
+  padding: 7px 10px;
+  border: 1px solid
+    rgba(155, 168, 218, 0.18);
+  border-radius: 10px;
+  color: var(--text-soft);
+  background:
+    rgba(7, 9, 16, 0.78);
+  box-shadow:
+    0 10px 24px
+    rgba(0, 0, 0, 0.28);
+  text-align: center;
+  backdrop-filter: blur(12px);
+  white-space: nowrap;
+  transition:
+    border-color 180ms ease,
+    color 180ms ease,
+    transform 180ms ease;
+}
+
+.agent-scene-label span,
+.forge-core-label span {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--text-muted);
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+}
+
+.agent-scene-label strong,
+.forge-core-label strong {
+  display: block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.agent-scene-label.is-active {
+  border-color:
+    rgba(143, 114, 255, 0.7);
+  color: #ffffff;
+  transform: translateY(-2px);
+}
+
+.agent-scene-label.is-complete {
+  border-color:
+    rgba(69, 230, 161, 0.55);
+  color: var(--green);
+}
+
+.agent-scene-label.is-failed {
+  border-color:
+    rgba(255, 86, 120, 0.7);
+  color: var(--danger);
+}
+
+.forge-core-label {
+  min-width: 105px;
+  border-color:
+    rgba(143, 114, 255, 0.46);
+}
+
+.forge-core-label strong {
+  color: var(--primary-bright);
+  letter-spacing: 0.12em;
+}
+
+@media (max-width: 760px) {
+  .agent-scene-label {
+    min-width: 88px;
+    padding: 5px 7px;
+  }
+
+  .agent-scene-label strong {
+    font-size: 8px;
+  }
+
+  .agent-scene-label span {
+    font-size: 7px;
+  }
+}
+
+@media (
+  prefers-reduced-motion:
+  reduce
+) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration:
+      0.01ms !important;
+    animation-iteration-count:
+      1 !important;
+    transition-duration:
+      0.01ms !important;
+  }
+}

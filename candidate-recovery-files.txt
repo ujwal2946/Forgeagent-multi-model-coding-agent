@@ -1,0 +1,4076 @@
+
+============================================================
+FILE: agents\ensemble.py
+============================================================
+
+from __future__ import annotations
+
+import ast
+import json
+import time
+from concurrent.futures import (
+    ThreadPoolExecutor,
+    as_completed,
+)
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Sequence
+
+from agents.coder import (
+    CodeArtifact,
+    create_code,
+    determine_simplicity_policy,
+)
+from agents.planner import (
+    ImplementationPlan,
+)
+from agents.requirement_analyzer import (
+    TaskProfile,
+    extract_json,
+)
+from models.registry import (
+    ModelConfig,
+    get_reviewer_model,
+)
+from ollama_client import (
+    generate_response,
+)
+
+
+MAX_PARALLEL_MODELS = 4
+
+MAX_REVIEW_CONTENT_PER_CANDIDATE = (
+    16_000
+)
+
+BLOCKING_VALIDATION_PREFIXES = (
+    "Candidate returned no application files.",
+    "Duplicate file path:",
+    "Empty file:",
+    "Python syntax error in",
+    "Candidate contains a test file:",
+)
+
+
+@dataclass(frozen=True)
+class CandidateResult:
+    model_id: str
+    display_name: str
+    provider: str
+    role: str
+    success: bool
+    duration_seconds: float
+    artifact: CodeArtifact | None
+    validation_score: int
+    validation_issues: tuple[str, ...]
+    error: str | None
+
+
+@dataclass(frozen=True)
+class EnsembleResult:
+    selected_artifact: CodeArtifact
+    selected_model_id: str
+    selected_display_name: str
+    selection_reason: str
+    candidates: tuple[
+        CandidateResult,
+        ...,
+    ]
+
+
+def is_candidate_test_path(
+    file_path: str,
+) -> bool:
+    path = PurePosixPath(
+        file_path.replace(
+            "\\",
+            "/",
+        )
+    )
+
+    lower_parts = [
+        part.lower()
+        for part in path.parts
+    ]
+
+    filename = path.name.lower()
+
+    return (
+        "tests" in lower_parts
+        or filename in {
+            "test.py",
+            "tests.py",
+        }
+        or filename.startswith(
+            "test_"
+        )
+        or filename.endswith(
+            "_test.py"
+        )
+    )
+
+
+def remove_candidate_tests(
+    artifact: CodeArtifact,
+) -> CodeArtifact:
+    source_files = [
+        generated_file
+        for generated_file
+        in artifact.files
+        if not is_candidate_test_path(
+            generated_file.path
+        )
+    ]
+
+    if not source_files:
+        raise ValueError(
+            "Candidate returned only tests "
+            "and no application files."
+        )
+
+    removed_count = (
+        len(artifact.files)
+        - len(source_files)
+    )
+
+    notes = list(
+        artifact.notes
+    )
+
+    if removed_count:
+        notes.append(
+            f"Removed {removed_count} "
+            "candidate-generated test file(s). "
+            "Tests belong to the Tester Agent."
+        )
+
+    return CodeArtifact(
+        files=source_files,
+        notes=notes,
+    )
+
+
+def _python_complexity(
+    content: str,
+) -> tuple[
+    int,
+    int,
+    int,
+    int,
+]:
+    try:
+        tree = ast.parse(
+            content
+        )
+
+    except SyntaxError:
+        return 0, 0, 0, 0
+
+    classes = sum(
+        isinstance(
+            node,
+            ast.ClassDef,
+        )
+        for node in ast.walk(tree)
+    )
+
+    functions = sum(
+        isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+            ),
+        )
+        for node in ast.walk(tree)
+    )
+
+    imports = sum(
+        isinstance(
+            node,
+            (
+                ast.Import,
+                ast.ImportFrom,
+            ),
+        )
+        for node in ast.walk(tree)
+    )
+
+    statements = sum(
+        isinstance(
+            node,
+            ast.stmt,
+        )
+        for node in ast.walk(tree)
+    )
+
+    return (
+        classes,
+        functions,
+        imports,
+        statements,
+    )
+
+
+def _has_blocking_issues(
+    issues: Sequence[str],
+) -> bool:
+    for issue in issues:
+        normalized_issue = (
+            str(issue).strip()
+        )
+
+        if normalized_issue.startswith(
+            BLOCKING_VALIDATION_PREFIXES
+        ):
+            return True
+
+    return False
+
+
+def _candidate_is_valid(
+    artifact: CodeArtifact | None,
+    score: int,
+    issues: Sequence[str],
+) -> bool:
+    if artifact is None:
+        return False
+
+    if not artifact.files:
+        return False
+
+    if score <= 0:
+        return False
+
+    if _has_blocking_issues(
+        issues
+    ):
+        return False
+
+    return True
+
+
+def validate_candidate(
+    artifact: CodeArtifact,
+    requirement: str,
+    profile: TaskProfile,
+) -> tuple[
+    int,
+    list[str],
+]:
+    """
+    Score a candidate and record both blocking
+    validation failures and non-blocking quality
+    observations.
+    """
+    score = 100
+    issues: list[str] = []
+
+    if not artifact.files:
+        return 0, [
+            (
+                "Candidate returned no "
+                "application files."
+            )
+        ]
+
+    policy = (
+        determine_simplicity_policy(
+            requirement=requirement,
+            profile=profile,
+        )
+    )
+
+    seen_paths: set[str] = set()
+
+    total_lines = 0
+    total_classes = 0
+    total_functions = 0
+    total_imports = 0
+    total_statements = 0
+
+    requirement_lower = (
+        requirement.lower()
+    )
+
+    class_requested = (
+        " class "
+        in f" {requirement_lower} "
+        or "object-oriented"
+        in requirement_lower
+        or "object oriented"
+        in requirement_lower
+    )
+
+    for generated_file in (
+        artifact.files
+    ):
+        normalized_path = (
+            generated_file.path.replace(
+                "\\",
+                "/",
+            )
+        )
+
+        if normalized_path in seen_paths:
+            score -= 30
+
+            issues.append(
+                "Duplicate file path: "
+                f"{normalized_path}"
+            )
+
+        seen_paths.add(
+            normalized_path
+        )
+
+        if is_candidate_test_path(
+            normalized_path
+        ):
+            score -= 30
+
+            issues.append(
+                "Candidate contains a test "
+                f"file: {normalized_path}"
+            )
+
+            continue
+
+        content = (
+            generated_file.content.strip()
+        )
+
+        if not content:
+            score -= 50
+
+            issues.append(
+                f"Empty file: {normalized_path}"
+            )
+
+            continue
+
+        line_count = len(
+            generated_file
+            .content
+            .splitlines()
+        )
+
+        total_lines += line_count
+
+        if normalized_path.lower().endswith(
+            ".py"
+        ):
+            try:
+                ast.parse(
+                    generated_file.content,
+                    filename=normalized_path,
+                )
+
+            except SyntaxError as error:
+                score -= 70
+
+                issues.append(
+                    "Python syntax error in "
+                    f"{normalized_path}: "
+                    f"{error.msg}"
+                )
+
+                continue
+
+            (
+                classes,
+                functions,
+                imports,
+                statements,
+            ) = _python_complexity(
+                generated_file.content
+            )
+
+            total_classes += classes
+            total_functions += functions
+            total_imports += imports
+            total_statements += statements
+
+    if policy.is_simple_task:
+        extra_files = max(
+            0,
+            (
+                len(artifact.files)
+                - policy
+                .maximum_source_files
+            ),
+        )
+
+        if extra_files:
+            score -= (
+                extra_files * 25
+            )
+
+            issues.append(
+                "Simple task contains "
+                "unnecessary source files."
+            )
+
+        if total_lines > 100:
+            line_penalty = min(
+                30,
+                (
+                    total_lines - 100
+                )
+                // 5,
+            )
+
+            score -= line_penalty
+
+            issues.append(
+                "Simple task is too long: "
+                f"{total_lines} lines."
+            )
+
+        elif total_lines <= 60:
+            score += 12
+
+        elif total_lines <= 100:
+            score += 5
+
+        if (
+            total_classes
+            and not class_requested
+        ):
+            score -= (
+                total_classes * 20
+            )
+
+            issues.append(
+                "Simple task uses "
+                "unrequested classes."
+            )
+
+        if total_imports > 2:
+            score -= (
+                total_imports - 2
+            ) * 5
+
+            issues.append(
+                "Simple task contains "
+                "unnecessary imports."
+            )
+
+        if total_functions > 5:
+            score -= (
+                total_functions - 5
+            ) * 4
+
+            issues.append(
+                "Simple task contains too "
+                "many functions."
+            )
+
+        if total_statements > 50:
+            score -= min(
+                20,
+                (
+                    total_statements - 50
+                )
+                // 2,
+            )
+
+            issues.append(
+                "Simple task contains "
+                "unnecessary logic."
+            )
+
+        unnecessary_paths = {
+            "readme.md",
+            "requirements.txt",
+            "pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            "config.py",
+        }
+
+        for generated_file in (
+            artifact.files
+        ):
+            normalized_name = (
+                generated_file
+                .path
+                .replace("\\", "/")
+                .lower()
+            )
+
+            if (
+                normalized_name
+                in unnecessary_paths
+            ):
+                score -= 15
+
+                issues.append(
+                    "Simple task contains "
+                    "unnecessary file: "
+                    f"{generated_file.path}"
+                )
+
+    else:
+        if len(
+            artifact.files
+        ) <= 10:
+            score += 2
+
+    return (
+        max(
+            score,
+            0,
+        ),
+        issues,
+    )
+
+
+def generate_candidate(
+    requirement: str,
+    profile: TaskProfile,
+    plan: ImplementationPlan,
+    model: ModelConfig,
+) -> CandidateResult:
+    started_at = (
+        time.perf_counter()
+    )
+
+    try:
+        artifact = create_code(
+            requirement=requirement,
+            profile=profile,
+            plan=plan,
+            model_id=model.model_id,
+        )
+
+        artifact = (
+            remove_candidate_tests(
+                artifact
+            )
+        )
+
+        (
+            score,
+            issues,
+        ) = validate_candidate(
+            artifact=artifact,
+            requirement=requirement,
+            profile=profile,
+        )
+
+        valid = _candidate_is_valid(
+            artifact=artifact,
+            score=score,
+            issues=issues,
+        )
+
+        error_message = (
+            None
+            if valid
+            else (
+                "Candidate failed deterministic "
+                "validation."
+            )
+        )
+
+        return CandidateResult(
+            model_id=model.model_id,
+            display_name=(
+                model.display_name
+            ),
+            provider=model.provider,
+            role=model.primary_role,
+            success=valid,
+            duration_seconds=round(
+                (
+                    time.perf_counter()
+                    - started_at
+                ),
+                2,
+            ),
+            artifact=artifact,
+            validation_score=score,
+            validation_issues=tuple(
+                issues
+            ),
+            error=error_message,
+        )
+
+    except Exception as error:
+        return CandidateResult(
+            model_id=model.model_id,
+            display_name=(
+                model.display_name
+            ),
+            provider=model.provider,
+            role=model.primary_role,
+            success=False,
+            duration_seconds=round(
+                (
+                    time.perf_counter()
+                    - started_at
+                ),
+                2,
+            ),
+            artifact=None,
+            validation_score=0,
+            validation_issues=(),
+            error=str(error),
+        )
+
+
+def generate_candidates(
+    requirement: str,
+    profile: TaskProfile,
+    plan: ImplementationPlan,
+    models: Sequence[
+        ModelConfig
+    ],
+) -> list[CandidateResult]:
+    if not models:
+        raise RuntimeError(
+            "No candidate models were "
+            "selected by the router."
+        )
+
+    results: list[
+        CandidateResult
+    ] = []
+
+    worker_count = min(
+        len(models),
+        MAX_PARALLEL_MODELS,
+    )
+
+    with ThreadPoolExecutor(
+        max_workers=worker_count,
+        thread_name_prefix=(
+            "model-candidate"
+        ),
+    ) as executor:
+        future_to_model = {
+            executor.submit(
+                generate_candidate,
+                requirement,
+                profile,
+                plan,
+                model,
+            ): model
+            for model in models
+        }
+
+        for future in as_completed(
+            future_to_model
+        ):
+            model = future_to_model[
+                future
+            ]
+
+            try:
+                result = future.result()
+
+            except Exception as error:
+                result = CandidateResult(
+                    model_id=(
+                        model.model_id
+                    ),
+                    display_name=(
+                        model.display_name
+                    ),
+                    provider=(
+                        model.provider
+                    ),
+                    role=(
+                        model.primary_role
+                    ),
+                    success=False,
+                    duration_seconds=0,
+                    artifact=None,
+                    validation_score=0,
+                    validation_issues=(),
+                    error=str(error),
+                )
+
+            results.append(
+                result
+            )
+
+    priority_by_model = {
+        model.model_id: model.priority
+        for model in models
+    }
+
+    results.sort(
+        key=lambda candidate: (
+            priority_by_model.get(
+                candidate.model_id,
+                999,
+            )
+        )
+    )
+
+    return results
+
+
+def artifact_for_review(
+    artifact: CodeArtifact,
+) -> dict[str, object]:
+    files: list[
+        dict[str, str]
+    ] = []
+
+    used_characters = 0
+
+    for generated_file in (
+        artifact.files
+    ):
+        remaining = (
+            MAX_REVIEW_CONTENT_PER_CANDIDATE
+            - used_characters
+        )
+
+        if remaining <= 0:
+            break
+
+        content = (
+            generated_file.content[
+                :remaining
+            ]
+        )
+
+        used_characters += len(
+            content
+        )
+
+        files.append(
+            {
+                "path": (
+                    generated_file.path
+                ),
+                "content": content,
+            }
+        )
+
+    return {
+        "files": files,
+        "notes": list(
+            artifact.notes
+        ),
+    }
+
+
+def _candidate_failure_text(
+    candidate: CandidateResult,
+) -> str:
+    if candidate.error:
+        error_text = candidate.error
+
+    elif candidate.validation_issues:
+        error_text = "; ".join(
+            candidate.validation_issues
+        )
+
+    else:
+        error_text = (
+            "Unknown candidate failure."
+        )
+
+    if candidate.validation_issues:
+        issue_text = "; ".join(
+            candidate.validation_issues
+        )
+
+        if issue_text not in error_text:
+            error_text = (
+                f"{error_text} "
+                f"Issues: {issue_text}"
+            )
+
+    return (
+        f"- {candidate.model_id}: "
+        f"{error_text}"
+    )
+
+
+def choose_fallback_candidate(
+    candidates: Sequence[
+        CandidateResult
+    ],
+) -> CandidateResult:
+    valid_candidates = [
+        candidate
+        for candidate in candidates
+        if (
+            candidate.success
+            and candidate.artifact
+            is not None
+            and _candidate_is_valid(
+                artifact=(
+                    candidate.artifact
+                ),
+                score=(
+                    candidate
+                    .validation_score
+                ),
+                issues=(
+                    candidate
+                    .validation_issues
+                ),
+            )
+        )
+    ]
+
+    if not valid_candidates:
+        errors = "\n".join(
+            _candidate_failure_text(
+                candidate
+            )
+            for candidate in candidates
+        )
+
+        raise RuntimeError(
+            "All model candidates failed "
+            "validation:\n"
+            f"{errors}"
+        )
+
+    return max(
+        valid_candidates,
+        key=lambda candidate: (
+            candidate.validation_score,
+            -len(
+                candidate.artifact.files
+                if candidate.artifact
+                is not None
+                else []
+            ),
+            -sum(
+                len(
+                    file.content.splitlines()
+                )
+                for file in (
+                    candidate
+                    .artifact
+                    .files
+                    if candidate.artifact
+                    is not None
+                    else []
+                )
+            ),
+            -candidate.duration_seconds,
+        ),
+    )
+
+
+def _valid_candidates(
+    candidates: Sequence[
+        CandidateResult
+    ],
+) -> list[CandidateResult]:
+    return [
+        candidate
+        for candidate in candidates
+        if (
+            candidate.success
+            and candidate.artifact
+            is not None
+            and _candidate_is_valid(
+                artifact=(
+                    candidate.artifact
+                ),
+                score=(
+                    candidate
+                    .validation_score
+                ),
+                issues=(
+                    candidate
+                    .validation_issues
+                ),
+            )
+        )
+    ]
+
+
+def review_candidates(
+    requirement: str,
+    profile: TaskProfile,
+    plan: ImplementationPlan,
+    candidates: Sequence[
+        CandidateResult
+    ],
+    use_ai_reviewer: bool,
+) -> tuple[
+    CandidateResult,
+    str,
+]:
+    valid_candidates = (
+        _valid_candidates(
+            candidates
+        )
+    )
+
+    if not valid_candidates:
+        fallback = (
+            choose_fallback_candidate(
+                candidates
+            )
+        )
+
+        return (
+            fallback,
+            (
+                "Used deterministic validation "
+                "because no AI-reviewable "
+                "candidate was available."
+            ),
+        )
+
+    policy = (
+        determine_simplicity_policy(
+            requirement=requirement,
+            profile=profile,
+        )
+    )
+
+    if not use_ai_reviewer:
+        fallback = (
+            choose_fallback_candidate(
+                candidates
+            )
+        )
+
+        if policy.is_simple_task:
+            reason = (
+                "Quick mode selected the "
+                "smallest valid implementation "
+                "with the strongest "
+                "deterministic score."
+            )
+
+        else:
+            reason = (
+                "Quick mode selected the valid "
+                "candidate with the strongest "
+                "deterministic score."
+            )
+
+        return fallback, reason
+
+    candidate_payload: list[
+        dict[str, object]
+    ] = []
+
+    for candidate in valid_candidates:
+        if candidate.artifact is None:
+            continue
+
+        candidate_payload.append(
+            {
+                "model_id": (
+                    candidate.model_id
+                ),
+                "display_name": (
+                    candidate.display_name
+                ),
+                "provider": (
+                    candidate.provider
+                ),
+                "role": (
+                    candidate.role
+                ),
+                "duration_seconds": (
+                    candidate
+                    .duration_seconds
+                ),
+                "validation_score": (
+                    candidate
+                    .validation_score
+                ),
+                "validation_issues": (
+                    list(
+                        candidate
+                        .validation_issues
+                    )
+                ),
+                "file_count": len(
+                    candidate
+                    .artifact
+                    .files
+                ),
+                "total_lines": sum(
+                    len(
+                        file
+                        .content
+                        .splitlines()
+                    )
+                    for file
+                    in candidate
+                    .artifact
+                    .files
+                ),
+                "artifact": (
+                    artifact_for_review(
+                        candidate.artifact
+                    )
+                ),
+            }
+        )
+
+    reviewer = get_reviewer_model()
+
+    prompt = f"""
+Select the strongest implementation candidate.
+
+ORIGINAL REQUIREMENT:
+{requirement}
+
+SIMPLE TASK:
+{policy.is_simple_task}
+
+IMPLEMENTATION PLAN:
+{json.dumps(plan.implementation_steps, indent=2)}
+
+CANDIDATES:
+{json.dumps(candidate_payload, indent=2)}
+
+SELECTION RULES:
+1. The implementation must satisfy the original requirement.
+2. Correctness is mandatory.
+3. Never select a candidate with a syntax or structural validation failure.
+4. Prefer the smallest correct implementation.
+5. Penalize unrequested classes and abstractions.
+6. Penalize unnecessary files and dependencies.
+7. Penalize speculative features.
+8. For a simple task, one concise source file is preferred.
+9. More files do not make a candidate better.
+10. Do not reward architecture that the requirement does not need.
+11. The selected code must remain easy to test.
+
+Return only:
+
+{{
+  "selected_model_id": "exact successful model ID",
+  "reason": "short selection reason",
+  "scores": {{
+    "model ID": 0
+  }}
+}}
+""".strip()
+
+    try:
+        response = generate_response(
+            prompt=prompt,
+            model_id=(
+                reviewer.model_id
+            ),
+            system_prompt=(
+                "You are a senior code "
+                "reviewer. Select only from "
+                "the supplied valid candidates. "
+                "Choose the smallest correct "
+                "and maintainable solution. "
+                "Never reward unnecessary "
+                "complexity. Return only "
+                "valid JSON."
+            ),
+            response_format="json",
+        )
+
+        data = extract_json(
+            response
+        )
+
+        selected_model_id = (
+            data.get(
+                "selected_model_id"
+            )
+        )
+
+        reason = str(
+            data.get(
+                "reason",
+                (
+                    "Selected by the "
+                    "ensemble reviewer."
+                ),
+            )
+        ).strip()
+
+        for candidate in (
+            valid_candidates
+        ):
+            if (
+                candidate.model_id
+                == selected_model_id
+            ):
+                return (
+                    candidate,
+                    reason,
+                )
+
+    except Exception:
+        pass
+
+    fallback = (
+        choose_fallback_candidate(
+            candidates
+        )
+    )
+
+    return (
+        fallback,
+        (
+            "The reviewer response was "
+            "unavailable or invalid. "
+            "Selected the valid candidate "
+            "with the strongest deterministic "
+            "score and smallest implementation."
+        ),
+    )
+
+
+def create_ensemble_code(
+    requirement: str,
+    profile: TaskProfile,
+    plan: ImplementationPlan,
+    models: Sequence[
+        ModelConfig
+    ],
+    use_ai_reviewer: bool = True,
+) -> EnsembleResult:
+    candidates = (
+        generate_candidates(
+            requirement=requirement,
+            profile=profile,
+            plan=plan,
+            models=models,
+        )
+    )
+
+    (
+        selected,
+        reason,
+    ) = review_candidates(
+        requirement=requirement,
+        profile=profile,
+        plan=plan,
+        candidates=candidates,
+        use_ai_reviewer=(
+            use_ai_reviewer
+        ),
+    )
+
+    if selected.artifact is None:
+        raise RuntimeError(
+            "Selected candidate has no "
+            "code artifact."
+        )
+
+    if not selected.success:
+        raise RuntimeError(
+            "Selected candidate did not "
+            "pass deterministic validation."
+        )
+
+    if _has_blocking_issues(
+        selected.validation_issues
+    ):
+        raise RuntimeError(
+            "Selected candidate contains "
+            "blocking validation issues."
+        )
+
+    clean_selected_artifact = (
+        remove_candidate_tests(
+            selected.artifact
+        )
+    )
+
+    return EnsembleResult(
+        selected_artifact=(
+            clean_selected_artifact
+        ),
+        selected_model_id=(
+            selected.model_id
+        ),
+        selected_display_name=(
+            selected.display_name
+        ),
+        selection_reason=reason,
+        candidates=tuple(
+            candidates
+        ),
+    )
+
+============================================================
+FILE: agents\coder.py
+============================================================
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from pathlib import Path, PurePosixPath
+
+from agents.planner import ImplementationPlan
+from agents.requirement_analyzer import (
+    TaskProfile,
+    extract_json,
+)
+from ollama_client import generate_response
+
+
+MAX_FILES = 20
+MAX_FILE_SIZE = 100_000
+
+ALLOWED_EXTENSIONS = {
+    ".py",
+    ".json",
+    ".md",
+    ".txt",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".html",
+    ".css",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+}
+
+
+@dataclass(frozen=True)
+class GeneratedFile:
+    path: str
+    content: str
+
+
+@dataclass(frozen=True)
+class CodeArtifact:
+    files: list[GeneratedFile]
+    notes: list[str]
+
+
+@dataclass(frozen=True)
+class SimplicityPolicy:
+    is_simple_task: bool
+    maximum_source_files: int
+    maximum_recommended_lines: int
+    allow_classes: bool
+    allow_external_dependencies: bool
+    reason: str
+
+
+def _real_frameworks(
+    profile: TaskProfile,
+) -> list[str]:
+    return [
+        framework
+        for framework in profile.frameworks
+        if (
+            framework
+            and framework.strip().lower()
+            not in {
+                "none",
+                "no framework",
+                "n/a",
+                "not required",
+            }
+        )
+    ]
+
+
+def determine_simplicity_policy(
+    requirement: str,
+    profile: TaskProfile,
+) -> SimplicityPolicy:
+    """
+    Decide how much structure is appropriate for the task.
+
+    This prevents small programs from becoming unnecessarily
+    large multi-file projects.
+    """
+    requirement_lower = requirement.lower()
+    word_count = len(requirement.split())
+
+    complex_markers = {
+        "website",
+        "web application",
+        "frontend",
+        "backend",
+        "api",
+        "database",
+        "authentication",
+        "dashboard",
+        "microservice",
+        "distributed",
+        "deployment",
+        "docker",
+        "react",
+        "fastapi",
+        "django",
+        "flask",
+        "multi-language",
+        "multiple languages",
+        "full stack",
+        "full-stack",
+    }
+
+    has_complex_marker = any(
+        marker in requirement_lower
+        for marker in complex_markers
+    )
+
+    frameworks = _real_frameworks(profile)
+
+    is_simple_task = (
+        word_count <= 120
+        and len(profile.languages) <= 1
+        and len(frameworks) == 0
+        and not profile.requires_database
+        and profile.number_of_components <= 4
+        and profile.complexity <= 3
+        and not has_complex_marker
+    )
+
+    if is_simple_task:
+        return SimplicityPolicy(
+            is_simple_task=True,
+            maximum_source_files=1,
+            maximum_recommended_lines=100,
+            allow_classes=False,
+            allow_external_dependencies=False,
+            reason=(
+                "This is a small, single-purpose program. "
+                "Generate one direct source file without unnecessary "
+                "classes, configuration, architecture or dependencies."
+            ),
+        )
+
+    return SimplicityPolicy(
+        is_simple_task=False,
+        maximum_source_files=MAX_FILES,
+        maximum_recommended_lines=2_000,
+        allow_classes=True,
+        allow_external_dependencies=True,
+        reason=(
+            "The requirement may need multiple components. "
+            "Use only the structure required to implement it correctly."
+        ),
+    )
+
+
+def validate_file_path(
+    file_path: str,
+) -> str:
+    """
+    Validate a generated file path.
+    """
+    if not file_path or not file_path.strip():
+        raise ValueError(
+            "Generated file path cannot be empty."
+        )
+
+    normalized = PurePosixPath(
+        file_path.strip().replace("\\", "/")
+    )
+
+    if normalized.is_absolute():
+        raise ValueError(
+            f"Absolute paths are not permitted: {file_path}"
+        )
+
+    if ".." in normalized.parts:
+        raise ValueError(
+            f"Parent-directory access is not permitted: {file_path}"
+        )
+
+    if any(":" in part for part in normalized.parts):
+        raise ValueError(
+            f"Drive-qualified paths are not permitted: {file_path}"
+        )
+
+    if normalized.name in {"", ".", ".."}:
+        raise ValueError(
+            f"Invalid generated file path: {file_path}"
+        )
+
+    if normalized.name.lower() == ".env":
+        raise ValueError(
+            "Generating a real .env file is not permitted."
+        )
+
+    extension = normalized.suffix.lower()
+
+    if extension not in ALLOWED_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported file extension '{extension}' "
+            f"for file: {file_path}"
+        )
+
+    return normalized.as_posix()
+
+
+def create_code(
+    requirement: str,
+    profile: TaskProfile,
+    plan: ImplementationPlan,
+    model_id: str,
+) -> CodeArtifact:
+    """
+    Ask one model to generate appropriately sized source files.
+    """
+    policy = determine_simplicity_policy(
+        requirement=requirement,
+        profile=profile,
+    )
+
+    profile_json = json.dumps(
+        asdict(profile),
+        indent=2,
+    )
+
+    plan_json = json.dumps(
+        asdict(plan),
+        indent=2,
+    )
+
+    simplicity_rules = f"""
+SIMPLICITY POLICY:
+- Simple task: {policy.is_simple_task}
+- Maximum application source files: {policy.maximum_source_files}
+- Recommended maximum total lines: {policy.maximum_recommended_lines}
+- Classes allowed: {policy.allow_classes}
+- External dependencies allowed: {policy.allow_external_dependencies}
+- Reason: {policy.reason}
+"""
+
+    if policy.is_simple_task:
+        simplicity_rules += """
+MANDATORY RULES FOR THIS SIMPLE TASK:
+- Generate exactly one application source file.
+- Use direct functions and if/else logic.
+- Do not create classes unless the user explicitly requested a class.
+- Do not use design patterns.
+- Do not create configuration files.
+- Do not create package directories.
+- Do not create README or documentation files.
+- Do not create requirements.txt or pyproject.toml.
+- Do not add logging, dataclasses, protocols or custom exceptions.
+- Do not add behavior that was not requested.
+- Do not validate input types inside a function unless requested.
+- A command-line entry point may read input and print the result.
+- Keep the implementation short and readable.
+- Tests are generated later by the Tester Agent.
+"""
+
+    prompt = f"""
+Generate the application source files required by the user.
+
+ORIGINAL REQUIREMENT:
+{requirement}
+
+TASK PROFILE:
+{profile_json}
+
+IMPLEMENTATION PLAN:
+{plan_json}
+
+{simplicity_rules}
+
+Return exactly one valid JSON object:
+
+{{
+  "files": [
+    {{
+      "path": "relative/path/to/file.py",
+      "content": "complete file content"
+    }}
+  ],
+  "notes": [
+    "short implementation note"
+  ]
+}}
+
+GENERAL RULES:
+- Implement only behavior explicitly required by the user.
+- Prefer the smallest correct implementation.
+- Do not add speculative features.
+- Do not add unnecessary abstractions.
+- Do not create duplicate implementations.
+- Return complete and executable source files.
+- Use only relative paths.
+- Never use ../ or absolute paths.
+- Never generate a real .env file.
+- Do not execute anything.
+- Do not generate tests.
+- Do not include Markdown fences.
+- Return only valid JSON.
+""".strip()
+
+    response = generate_response(
+        prompt=prompt,
+        model_id=model_id,
+        system_prompt=(
+            "You are a disciplined coding agent. "
+            "Produce the smallest correct implementation that satisfies "
+            "the requirement. Never over-engineer simple tasks. "
+            "Return only valid JSON."
+        ),
+        response_format="json",
+    )
+
+    data = extract_json(response)
+    raw_files = data.get("files", [])
+
+    if not isinstance(raw_files, list):
+        raise ValueError(
+            "The coding agent returned an invalid files field."
+        )
+
+    if not raw_files:
+        raise ValueError(
+            "The coding agent returned no project files."
+        )
+
+    maximum_files = min(
+        MAX_FILES,
+        policy.maximum_source_files,
+    )
+
+    if len(raw_files) > maximum_files:
+        raise ValueError(
+            "The coding agent over-engineered the task. "
+            f"Maximum source files allowed: {maximum_files}; "
+            f"received: {len(raw_files)}."
+        )
+
+    generated_files: list[GeneratedFile] = []
+    seen_paths: set[str] = set()
+
+    for raw_file in raw_files:
+        if not isinstance(raw_file, dict):
+            raise ValueError(
+                "Each generated file must be a JSON object."
+            )
+
+        if "path" not in raw_file:
+            raise ValueError(
+                "A generated file is missing its path."
+            )
+
+        if "content" not in raw_file:
+            raise ValueError(
+                "A generated file is missing its content."
+            )
+
+        safe_path = validate_file_path(
+            str(raw_file["path"])
+        )
+
+        content = str(raw_file["content"])
+
+        if safe_path in seen_paths:
+            raise ValueError(
+                f"Duplicate generated file: {safe_path}"
+            )
+
+        content_size = len(
+            content.encode("utf-8")
+        )
+
+        if content_size > MAX_FILE_SIZE:
+            raise ValueError(
+                f"Generated file is too large: {safe_path}"
+            )
+
+        if (
+            policy.is_simple_task
+            and len(content.splitlines())
+            > policy.maximum_recommended_lines
+        ):
+            raise ValueError(
+                "The coding agent produced unnecessary complexity. "
+                f"{safe_path} contains {len(content.splitlines())} "
+                f"lines; simple tasks allow at most "
+                f"{policy.maximum_recommended_lines} lines."
+            )
+
+        seen_paths.add(safe_path)
+
+        generated_files.append(
+            GeneratedFile(
+                path=safe_path,
+                content=content,
+            )
+        )
+
+    raw_notes = data.get("notes", [])
+
+    if not isinstance(raw_notes, list):
+        raw_notes = [str(raw_notes)]
+
+    return CodeArtifact(
+        files=generated_files,
+        notes=[
+            str(note)
+            for note in raw_notes
+        ],
+    )
+
+
+def save_artifact(
+    artifact: CodeArtifact,
+    output_directory: str = "generated/current",
+) -> Path:
+    """
+    Save generated files inside the controlled output directory.
+    """
+    root = Path(output_directory).resolve()
+
+    if root.exists() and not root.is_dir():
+        raise ValueError(
+            "Output path exists as a file instead of a directory: "
+            f"{root}"
+        )
+
+    root.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    for generated_file in artifact.files:
+        safe_path = validate_file_path(
+            generated_file.path
+        )
+
+        path_parts = PurePosixPath(
+            safe_path
+        ).parts
+
+        target = root.joinpath(
+            *path_parts
+        ).resolve()
+
+        try:
+            target.relative_to(root)
+        except ValueError as error:
+            raise ValueError(
+                "Generated file attempted to escape the output "
+                f"directory: {safe_path}"
+            ) from error
+
+        if target.exists() and target.is_dir():
+            raise ValueError(
+                f"Generated file path is already a directory: {safe_path}"
+            )
+
+        target.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        target.write_text(
+            generated_file.content,
+            encoding="utf-8",
+        )
+
+    return root
+
+============================================================
+FILE: agents\debugger.py
+============================================================
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from ollama_client import generate_response
+
+
+ALLOWED_EXTENSIONS = {
+    ".py",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".java",
+    ".c",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".cs",
+    ".go",
+    ".rs",
+    ".php",
+    ".html",
+    ".css",
+    ".json",
+    ".md",
+}
+
+IGNORED_DIRECTORIES = {
+    ".git",
+    "__pycache__",
+    "node_modules",
+    ".pytest_cache",
+    ".venv",
+    "venv",
+}
+
+MAX_FILE_SIZE = 50_000
+MAX_PROJECT_CHARACTERS = 120_000
+MAX_RESPONSE_ATTEMPTS = 3
+
+
+@dataclass
+class DebuggedFile:
+    path: str
+    content: str
+
+
+@dataclass
+class DebugResult:
+    files: list[DebuggedFile]
+    explanation: str
+
+
+class DebuggerAgent:
+    def __init__(self, model_id: str) -> None:
+        self.model_id = model_id
+
+    def debug(
+        self,
+        requirement: str,
+        project_directory: str | Path,
+        test_output: str,
+    ) -> DebugResult:
+        project_path = Path(project_directory).resolve()
+
+        if not project_path.is_dir():
+            raise ValueError(
+                f"Project directory does not exist: {project_path}"
+            )
+
+        project_files = self._read_project_files(project_path)
+
+        if not project_files:
+            raise ValueError(
+                "No readable project source files were found."
+            )
+
+        prompt = self._build_prompt(
+            requirement=requirement,
+            project_files=project_files,
+            test_output=test_output,
+        )
+
+        last_error: ValueError | None = None
+
+        for response_attempt in range(
+            1,
+            MAX_RESPONSE_ATTEMPTS + 1,
+        ):
+            response = generate_response(
+                prompt=prompt,
+                model_id=self.model_id,
+                system_prompt=(
+                    "You are a software debugging agent. Fix "
+                    "application source code only. Tests are protected "
+                    "and cannot be changed. Never return empty files. "
+                    "For import errors, repair the source module or "
+                    "package structure, such as adding a complete "
+                    "__init__.py file or correcting source placement. "
+                    "Return complete corrected source files as valid "
+                    "JSON."
+                ),
+                response_format="json",
+            )
+
+            try:
+                return self._parse_response(response)
+
+            except ValueError as error:
+                last_error = error
+
+                if response_attempt >= MAX_RESPONSE_ATTEMPTS:
+                    break
+
+                prompt += self._build_retry_instruction(
+                    error=error,
+                    next_attempt=response_attempt + 1,
+                )
+
+        raise ValueError(
+            "Debugger could not produce a safe and valid source-code "
+            f"correction after {MAX_RESPONSE_ATTEMPTS} attempts. "
+            f"Last error: {last_error}"
+        )
+
+    def apply_fixes(
+        self,
+        project_directory: str | Path,
+        debug_result: DebugResult,
+    ) -> list[Path]:
+        project_path = Path(project_directory).resolve()
+
+        if not project_path.is_dir():
+            raise ValueError(
+                f"Project directory does not exist: {project_path}"
+            )
+
+        written_files: list[Path] = []
+
+        for debugged_file in debug_result.files:
+            relative_path = self._validate_relative_path(
+                debugged_file.path
+            )
+
+            if self._is_test_file(relative_path):
+                raise ValueError(
+                    "Debugger attempted to modify a test: "
+                    f"{relative_path.as_posix()}"
+                )
+
+            destination = project_path.joinpath(
+                *relative_path.parts
+            ).resolve()
+
+            try:
+                destination.relative_to(project_path)
+            except ValueError as error:
+                raise ValueError(
+                    f"Unsafe debugger path: {relative_path}"
+                ) from error
+
+            if (
+                destination.exists()
+                and destination.is_dir()
+            ):
+                raise ValueError(
+                    "Debugger file path is already a directory: "
+                    f"{relative_path.as_posix()}"
+                )
+
+            destination.parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            existing_content: str | None = None
+
+            if destination.exists():
+                try:
+                    existing_content = destination.read_text(
+                        encoding="utf-8"
+                    )
+                except (UnicodeDecodeError, OSError):
+                    existing_content = None
+
+            if existing_content == debugged_file.content:
+                raise ValueError(
+                    "Debugger returned an unchanged source file: "
+                    f"{relative_path.as_posix()}"
+                )
+
+            destination.write_text(
+                debugged_file.content,
+                encoding="utf-8",
+            )
+
+            written_files.append(destination)
+
+        if not written_files:
+            raise ValueError(
+                "Debugger did not apply any source-code corrections."
+            )
+
+        return written_files
+
+    def _read_project_files(
+        self,
+        project_path: Path,
+    ) -> dict[str, str]:
+        project_files: dict[str, str] = {}
+        total_characters = 0
+
+        for file_path in sorted(project_path.rglob("*")):
+            if not file_path.is_file():
+                continue
+
+            relative_path = file_path.relative_to(project_path)
+
+            if any(
+                part.lower() in IGNORED_DIRECTORIES
+                for part in relative_path.parts
+            ):
+                continue
+
+            relative_posix_path = PurePosixPath(
+                relative_path.as_posix()
+            )
+
+            if self._is_test_file(relative_posix_path):
+                continue
+
+            if (
+                file_path.suffix.lower()
+                not in ALLOWED_EXTENSIONS
+            ):
+                continue
+
+            try:
+                file_size = file_path.stat().st_size
+            except OSError:
+                continue
+
+            if file_size > MAX_FILE_SIZE:
+                continue
+
+            try:
+                content = file_path.read_text(
+                    encoding="utf-8"
+                )
+            except (UnicodeDecodeError, OSError):
+                continue
+
+            total_characters += len(content)
+
+            if total_characters > MAX_PROJECT_CHARACTERS:
+                break
+
+            project_files[
+                relative_path.as_posix()
+            ] = content
+
+        return project_files
+
+    def _build_prompt(
+        self,
+        requirement: str,
+        project_files: dict[str, str],
+        test_output: str,
+    ) -> str:
+        files_text = "\n\n".join(
+            (
+                f"FILE: {path}\n"
+                f"```text\n{content}\n```"
+            )
+            for path, content in project_files.items()
+        )
+
+        return f"""
+Repair the generated project using the original requirement and
+execution failure below.
+
+ORIGINAL REQUIREMENT:
+{requirement}
+
+CURRENT APPLICATION SOURCE FILES:
+{files_text}
+
+TEST AND EXECUTION OUTPUT:
+{test_output}
+
+Rules:
+1. Diagnose the actual root cause.
+2. Correct application source files only.
+3. Never modify test files.
+4. Never return a file inside a tests directory.
+5. Never return test.py, tests.py, test_*.py or *_test.py.
+6. Never weaken, delete or bypass tests.
+7. Never return empty files.
+8. Preserve existing working features.
+9. Return complete file contents, not patches.
+10. Use only safe relative file paths.
+11. Do not include Markdown outside the JSON.
+12. Return at least one corrected source file.
+13. For import failures, repair the application module or package.
+14. You may create a missing __init__.py when required.
+15. A new __init__.py must export the required public functions.
+16. Do not change imports in protected tests.
+
+Example package correction:
+
+If tests import:
+
+    from calculator import add, subtract, multiply, divide
+
+and implementations exist in:
+
+    calculator/calculator.py
+
+then return:
+
+    calculator/__init__.py
+
+with complete content that imports and exports those functions.
+
+Return exactly this JSON structure:
+{{
+  "explanation": "Short explanation of the root cause and correction",
+  "files": [
+    {{
+      "path": "relative/path/to/source_file.py",
+      "content": "complete corrected file content"
+    }}
+  ]
+}}
+""".strip()
+
+    @staticmethod
+    def _build_retry_instruction(
+        error: ValueError,
+        next_attempt: int,
+    ) -> str:
+        return f"""
+
+IMPORTANT CORRECTION FOR RESPONSE ATTEMPT {next_attempt}:
+
+Your previous correction was rejected.
+
+Reason:
+{error}
+
+Return a real source-code correction that addresses the reported
+test failure.
+
+Rules:
+1. Never modify protected tests.
+2. Never return empty source files.
+3. Return complete file contents.
+4. Ensure the correction changes the failing behavior.
+5. Fix imports through application source files.
+6. Do not return the same unchanged content.
+
+For example, if tests contain:
+
+    from calculator import add, subtract, multiply, divide
+
+and implementations are located in:
+
+    calculator/calculator.py
+
+then calculator/__init__.py must contain:
+
+    from .calculator import add, subtract, multiply, divide
+
+    __all__ = [
+        "add",
+        "subtract",
+        "multiply",
+        "divide",
+    ]
+
+Do not return an empty __init__.py.
+Return only the required JSON object.
+""".rstrip()
+
+    def _parse_response(
+        self,
+        response: str,
+    ) -> DebugResult:
+        try:
+            data = json.loads(response)
+        except json.JSONDecodeError as error:
+            raise ValueError(
+                f"Debugger returned invalid JSON: {error}"
+            ) from error
+
+        if not isinstance(data, dict):
+            raise ValueError(
+                "Debugger response must be a JSON object."
+            )
+
+        explanation = data.get("explanation", "")
+        raw_files = data.get("files")
+
+        if not isinstance(explanation, str):
+            raise ValueError(
+                "Debugger explanation must be a string."
+            )
+
+        if not isinstance(raw_files, list) or not raw_files:
+            raise ValueError(
+                "Debugger did not return corrected files."
+            )
+
+        corrected_files: list[DebuggedFile] = []
+        seen_paths: set[str] = set()
+
+        for item in raw_files:
+            if not isinstance(item, dict):
+                raise ValueError(
+                    "Each corrected file must be a JSON object."
+                )
+
+            path = item.get("path")
+            content = item.get("content")
+
+            if not isinstance(path, str) or not path.strip():
+                raise ValueError(
+                    "Each corrected file requires a path."
+                )
+
+            if not isinstance(content, str):
+                raise ValueError(
+                    f"File content must be text: {path}"
+                )
+
+            if not content.strip():
+                raise ValueError(
+                    "Debugger returned an empty source file: "
+                    f"{path}. A correction must contain the "
+                    "complete implementation."
+                )
+
+            relative_path = self._validate_relative_path(path)
+            normalized_path = relative_path.as_posix()
+
+            if self._is_test_file(relative_path):
+                raise ValueError(
+                    "Debugger attempted to modify a test: "
+                    f"{normalized_path}"
+                )
+
+            if normalized_path in seen_paths:
+                raise ValueError(
+                    "Duplicate corrected file: "
+                    f"{normalized_path}"
+                )
+
+            if len(content) > MAX_FILE_SIZE:
+                raise ValueError(
+                    "Corrected file is too large: "
+                    f"{normalized_path}"
+                )
+
+            seen_paths.add(normalized_path)
+
+            corrected_files.append(
+                DebuggedFile(
+                    path=normalized_path,
+                    content=content,
+                )
+            )
+
+        return DebugResult(
+            files=corrected_files,
+            explanation=explanation.strip(),
+        )
+
+    @staticmethod
+    def _validate_relative_path(
+        path: str,
+    ) -> PurePosixPath:
+        normalized = path.strip().replace("\\", "/")
+        relative_path = PurePosixPath(normalized)
+
+        if not normalized:
+            raise ValueError("File path cannot be empty.")
+
+        if relative_path.is_absolute():
+            raise ValueError(
+                f"Absolute paths are forbidden: {path}"
+            )
+
+        if ".." in relative_path.parts:
+            raise ValueError(
+                f"Parent paths are forbidden: {path}"
+            )
+
+        if (
+            relative_path.suffix.lower()
+            not in ALLOWED_EXTENSIONS
+        ):
+            raise ValueError(
+                f"Unsupported file type: {path}"
+            )
+
+        if relative_path.name.lower() == ".env":
+            raise ValueError(
+                "The debugger cannot create or modify .env."
+            )
+
+        return relative_path
+
+    @staticmethod
+    def _is_test_file(
+        path: PurePosixPath,
+    ) -> bool:
+        lower_parts = [
+            part.lower()
+            for part in path.parts
+        ]
+
+        filename = path.name.lower()
+
+        return (
+            "tests" in lower_parts
+            or filename in {"test.py", "tests.py"}
+            or filename.startswith("test_")
+            or filename.endswith("_test.py")
+        )
+
+============================================================
+FILE: validation\static_validator.py
+============================================================
+
+import ast
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class ValidationIssue:
+    file_path: str
+    line: int
+    column: int
+    message: str
+    source_line: str
+
+
+@dataclass(frozen=True)
+class ValidationResult:
+    valid: bool
+    checked_files: list[str]
+    issues: list[ValidationIssue]
+
+
+def validate_python_source(
+    file_path: Path,
+    project_root: Path,
+) -> ValidationIssue | None:
+    try:
+        source = file_path.read_text(
+            encoding="utf-8"
+        )
+    except (OSError, UnicodeDecodeError) as error:
+        return ValidationIssue(
+            file_path=file_path.relative_to(
+                project_root
+            ).as_posix(),
+            line=0,
+            column=0,
+            message=f"Could not read file: {error}",
+            source_line="",
+        )
+
+    try:
+        ast.parse(
+            source,
+            filename=str(file_path),
+        )
+        return None
+
+    except SyntaxError as error:
+        return ValidationIssue(
+            file_path=file_path.relative_to(
+                project_root
+            ).as_posix(),
+            line=error.lineno or 0,
+            column=error.offset or 0,
+            message=error.msg,
+            source_line=(
+                error.text.strip()
+                if error.text
+                else ""
+            ),
+        )
+
+
+def validate_project(
+    project_directory: str,
+) -> ValidationResult:
+    root = Path(project_directory).resolve()
+
+    if not root.exists():
+        raise ValueError(
+            f"Project directory does not exist: {root}"
+        )
+
+    if not root.is_dir():
+        raise ValueError(
+            f"Project path is not a directory: {root}"
+        )
+
+    checked_files: list[str] = []
+    issues: list[ValidationIssue] = []
+
+    python_files = sorted(root.rglob("*.py"))
+
+    if not python_files:
+        raise ValueError(
+            "No Python files were found for validation."
+        )
+
+    for file_path in python_files:
+        relative_path = file_path.relative_to(
+            root
+        ).as_posix()
+
+        checked_files.append(relative_path)
+
+        issue = validate_python_source(
+            file_path=file_path,
+            project_root=root,
+        )
+
+        if issue is not None:
+            issues.append(issue)
+
+    return ValidationResult(
+        valid=not issues,
+        checked_files=checked_files,
+        issues=issues,
+    )
+
+============================================================
+FILE: ollama_client.py
+============================================================
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import requests
+
+from config import (
+    OLLAMA_BASE_URL,
+    OLLAMA_MODEL,
+)
+
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a coding assistant. "
+    "Return correct, concise and executable code."
+)
+
+RETRYABLE_STATUS_CODES = {
+    429,
+    500,
+    502,
+    503,
+    504,
+}
+
+MAX_REQUEST_ATTEMPTS = 3
+REQUEST_TIMEOUT_SECONDS = 600
+
+
+def list_installed_models() -> list[str]:
+    url = f"{OLLAMA_BASE_URL}/api/tags"
+
+    try:
+        response = requests.get(
+            url,
+            timeout=15,
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+        raw_models = data.get(
+            "models",
+            [],
+        )
+
+        installed: list[str] = []
+
+        for raw_model in raw_models:
+            if not isinstance(
+                raw_model,
+                dict,
+            ):
+                continue
+
+            model_name = raw_model.get(
+                "name"
+            )
+
+            if isinstance(
+                model_name,
+                str,
+            ):
+                installed.append(
+                    model_name
+                )
+
+        return installed
+
+    except requests.ConnectionError as error:
+        raise RuntimeError(
+            "Cannot connect to Ollama. "
+            "Ensure Ollama is running."
+        ) from error
+
+    except requests.RequestException as error:
+        raise RuntimeError(
+            "Could not read installed "
+            f"Ollama models: {error}"
+        ) from error
+
+
+def is_model_installed(
+    model_id: str,
+    installed_models: (
+        list[str] | None
+    ) = None,
+) -> bool:
+    available = (
+        installed_models
+        if installed_models is not None
+        else list_installed_models()
+    )
+
+    normalized_id = model_id.strip()
+
+    if normalized_id in available:
+        return True
+
+    if ":" not in normalized_id:
+        return (
+            f"{normalized_id}:latest"
+            in available
+        )
+
+    return False
+
+
+def validate_installed_models(
+    model_ids: list[str] | tuple[str, ...],
+) -> list[str]:
+    installed = list_installed_models()
+
+    missing = [
+        model_id
+        for model_id in model_ids
+        if not is_model_installed(
+            model_id,
+            installed,
+        )
+    ]
+
+    if missing:
+        raise ValueError(
+            "The following Ollama models are "
+            "not installed: "
+            + ", ".join(missing)
+        )
+
+    return installed
+
+
+def generate_response(
+    prompt: str,
+    model_id: str | None = None,
+    system_prompt: str = (
+        DEFAULT_SYSTEM_PROMPT
+    ),
+    response_format: (
+        str | dict[str, Any] | None
+    ) = None,
+    max_tokens: int | None = None,
+    context_size: int | None = None,
+    keep_alive: str = "10m",
+    fast_mode: bool = False,
+) -> str:
+    selected_model = (
+        model_id or OLLAMA_MODEL
+    )
+
+    if fast_mode:
+        effective_tokens = (
+            max_tokens or 800
+        )
+
+        effective_context = (
+            context_size or 4096
+        )
+    else:
+        effective_tokens = (
+            max_tokens or 4096
+        )
+
+        effective_context = (
+            context_size or 8192
+        )
+
+    url = f"{OLLAMA_BASE_URL}/api/chat"
+
+    payload: dict[str, Any] = {
+        "model": selected_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": system_prompt,
+            },
+            {
+                "role": "user",
+                "content": prompt,
+            },
+        ],
+        "stream": False,
+        "keep_alive": keep_alive,
+        "options": {
+            "temperature": 0,
+            "num_predict": (
+                effective_tokens
+            ),
+            "num_ctx": (
+                effective_context
+            ),
+        },
+    }
+
+    if response_format is not None:
+        payload["format"] = (
+            response_format
+        )
+
+    last_error: Exception | None = None
+
+    for attempt in range(
+        1,
+        MAX_REQUEST_ATTEMPTS + 1,
+    ):
+        try:
+            response = requests.post(
+                url,
+                json=payload,
+                timeout=(
+                    REQUEST_TIMEOUT_SECONDS
+                ),
+            )
+
+            if (
+                response.status_code
+                in RETRYABLE_STATUS_CODES
+                and attempt
+                < MAX_REQUEST_ATTEMPTS
+            ):
+                time.sleep(attempt * 2)
+                continue
+
+            response.raise_for_status()
+
+            data = response.json()
+            message = data.get(
+                "message"
+            )
+
+            if not isinstance(
+                message,
+                dict,
+            ):
+                raise RuntimeError(
+                    f"Model {selected_model} "
+                    "returned no message object."
+                )
+
+            content = message.get(
+                "content"
+            )
+
+            if not isinstance(
+                content,
+                str,
+            ):
+                raise RuntimeError(
+                    f"Model {selected_model} "
+                    "returned non-text content."
+                )
+
+            if not content.strip():
+                raise RuntimeError(
+                    f"Model {selected_model} "
+                    "returned an empty response."
+                )
+
+            return content
+
+        except requests.ConnectionError as error:
+            raise RuntimeError(
+                "Cannot connect to Ollama. "
+                "Ensure Ollama is running."
+            ) from error
+
+        except requests.Timeout as error:
+            last_error = error
+
+            if (
+                attempt
+                < MAX_REQUEST_ATTEMPTS
+            ):
+                time.sleep(attempt * 2)
+                continue
+
+        except requests.RequestException as error:
+            last_error = error
+
+            if (
+                attempt
+                < MAX_REQUEST_ATTEMPTS
+            ):
+                time.sleep(attempt * 2)
+                continue
+
+        except ValueError as error:
+            last_error = error
+
+            if (
+                attempt
+                < MAX_REQUEST_ATTEMPTS
+            ):
+                time.sleep(attempt * 2)
+                continue
+
+    raise RuntimeError(
+        f"Ollama model {selected_model} "
+        f"failed after "
+        f"{MAX_REQUEST_ATTEMPTS} attempts: "
+        f"{last_error}"
+    )
+
+============================================================
+FILE: models\registry.py
+============================================================
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+
+ExecutionMode = Literal[
+    "instant",
+    "quick",
+    "balanced",
+    "full",
+    "custom",
+]
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    model_id: str
+    display_name: str
+    provider: str
+    tier: str
+    primary_role: str
+    minimum_complexity: int
+    maximum_complexity: int
+    priority: int
+
+
+MODEL_REGISTRY: dict[str, ModelConfig] = {
+    "qwen_fast": ModelConfig(
+        model_id="qwen2.5-coder:1.5b",
+        display_name="Qwen 2.5 Coder 1.5B",
+        provider="Alibaba",
+        tier="fast",
+        primary_role="Fast coding candidate",
+        minimum_complexity=1,
+        maximum_complexity=3,
+        priority=1,
+    ),
+
+    "qwen_balanced": ModelConfig(
+        model_id="qwen2.5-coder:3b",
+        display_name="Qwen 2.5 Coder 3B",
+        provider="Alibaba",
+        tier="balanced",
+        primary_role="Lead coder and reviewer",
+        minimum_complexity=2,
+        maximum_complexity=6,
+        priority=2,
+    ),
+
+    "deepseek": ModelConfig(
+        model_id="deepseek-coder:1.3b",
+        display_name="DeepSeek Coder 1.3B",
+        provider="DeepSeek",
+        tier="fast",
+        primary_role="Alternative coding candidate",
+        minimum_complexity=1,
+        maximum_complexity=4,
+        priority=3,
+    ),
+
+    "granite": ModelConfig(
+        model_id="granite-code:3b-instruct",
+        display_name="Granite Code 3B Instruct",
+        provider="IBM",
+        tier="balanced",
+        primary_role="Architecture and coding candidate",
+        minimum_complexity=2,
+        maximum_complexity=6,
+        priority=4,
+    ),
+
+    "starcoder": ModelConfig(
+        model_id="starcoder2:3b",
+        display_name="StarCoder2 3B",
+        provider="BigCode",
+        tier="specialist",
+        primary_role="Multi-language coding candidate",
+        minimum_complexity=2,
+        maximum_complexity=6,
+        priority=5,
+    ),
+
+    "llama": ModelConfig(
+        model_id="llama3.2:3b",
+        display_name="Llama 3.2 3B",
+        provider="Meta",
+        tier="reasoning",
+        primary_role="Requirement and planning candidate",
+        minimum_complexity=2,
+        maximum_complexity=6,
+        priority=6,
+    ),
+
+    "gemma": ModelConfig(
+        model_id="gemma3:1b",
+        display_name="Gemma 3 1B",
+        provider="Google",
+        tier="fast",
+        primary_role="Clarification and review candidate",
+        minimum_complexity=1,
+        maximum_complexity=4,
+        priority=7,
+    ),
+
+    "phi": ModelConfig(
+        model_id="phi4-mini",
+        display_name="Phi-4 Mini",
+        provider="Microsoft",
+        tier="reasoning",
+        primary_role="Reasoning and review candidate",
+        minimum_complexity=2,
+        maximum_complexity=7,
+        priority=8,
+    ),
+}
+
+
+MODEL_ALIASES = {
+    "fast": "qwen_fast",
+    "balanced": "qwen_balanced",
+}
+
+
+def get_model(
+    name: str,
+) -> ModelConfig:
+    registry_name = MODEL_ALIASES.get(
+        name,
+        name,
+    )
+
+    model = MODEL_REGISTRY.get(
+        registry_name
+    )
+
+    if model is None:
+        raise ValueError(
+            f"Unknown model name: {name}"
+        )
+
+    return model
+
+
+def get_model_by_id(
+    model_id: str,
+) -> ModelConfig:
+    normalized_id = model_id.strip()
+
+    for model in MODEL_REGISTRY.values():
+        if model.model_id == normalized_id:
+            return model
+
+    raise ValueError(
+        f"Unknown model ID: {model_id}"
+    )
+
+
+def list_models() -> list[ModelConfig]:
+    return sorted(
+        MODEL_REGISTRY.values(),
+        key=lambda model: model.priority,
+    )
+
+
+def select_models_by_ids(
+    model_ids: list[str] | tuple[str, ...],
+    maximum_models: int = 4,
+) -> list[ModelConfig]:
+    unique_ids: list[str] = []
+
+    for model_id in model_ids:
+        normalized_id = model_id.strip()
+
+        if (
+            normalized_id
+            and normalized_id not in unique_ids
+        ):
+            unique_ids.append(normalized_id)
+
+    if not unique_ids:
+        raise ValueError(
+            "At least one model must be selected."
+        )
+
+    if len(unique_ids) > maximum_models:
+        raise ValueError(
+            f"A maximum of {maximum_models} models "
+            "can run in one project."
+        )
+
+    return [
+        get_model_by_id(model_id)
+        for model_id in unique_ids
+    ]
+
+
+def get_ensemble_models(
+    mode: ExecutionMode = "balanced",
+    custom_model_ids: (
+        list[str] | tuple[str, ...] | None
+    ) = None,
+) -> list[ModelConfig]:
+    if mode == "instant":
+        return [
+            get_model("qwen_fast"),
+        ]
+
+    if mode == "quick":
+        return [
+            get_model("qwen_fast"),
+            get_model("deepseek"),
+        ]
+
+    if mode == "balanced":
+        return [
+            get_model("qwen_balanced"),
+            get_model("deepseek"),
+            get_model("phi"),
+        ]
+
+    if mode == "full":
+        return [
+            get_model("qwen_balanced"),
+            get_model("deepseek"),
+            get_model("granite"),
+            get_model("starcoder"),
+        ]
+
+    if mode == "custom":
+        return select_models_by_ids(
+            custom_model_ids or [],
+            maximum_models=4,
+        )
+
+    raise ValueError(
+        f"Unknown execution mode: {mode}"
+    )
+
+
+def get_reviewer_model() -> ModelConfig:
+    return get_model("qwen_balanced")
+
+
+def get_debugger_model() -> ModelConfig:
+    return get_model("qwen_balanced")
+
+
+def get_testing_model() -> ModelConfig:
+    return get_model("qwen_balanced")
+
+
+def get_fast_testing_model() -> ModelConfig:
+    return get_model("qwen_fast")
+
+============================================================
+FILE: models\router.py
+============================================================
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from agents.requirement_analyzer import (
+    TaskProfile,
+)
+from models.registry import (
+    ExecutionMode,
+    ModelConfig,
+    get_ensemble_models,
+    get_model,
+)
+
+
+RequestedExecutionMode = Literal[
+    "auto",
+    "instant",
+    "quick",
+    "balanced",
+    "full",
+    "custom",
+]
+
+
+@dataclass(frozen=True)
+class RoutingDecision:
+    selected_model: ModelConfig
+
+    participating_models: tuple[
+        ModelConfig,
+        ...,
+    ]
+
+    execution_mode: ExecutionMode
+    score: int
+    reason: str
+    automatically_selected: bool
+
+
+def calculate_routing_score(
+    profile: TaskProfile,
+) -> int:
+    score = (
+        profile.complexity
+        + profile.reasoning_required
+    )
+
+    if profile.number_of_components >= 5:
+        score += 3
+    elif profile.number_of_components >= 3:
+        score += 2
+    elif profile.number_of_components >= 2:
+        score += 1
+
+    if profile.requires_database:
+        score += 3
+
+    if profile.requires_debugging:
+        score += 2
+
+    if len(profile.languages) > 1:
+        score += 3
+
+    real_frameworks = [
+        framework
+        for framework in profile.frameworks
+        if (
+            framework
+            and framework.strip().lower()
+            not in {
+                "none",
+                "no framework",
+                "n/a",
+            }
+        )
+    ]
+
+    if len(real_frameworks) > 1:
+        score += 2
+    elif len(real_frameworks) == 1:
+        score += 1
+
+    return score
+
+
+def _is_simple_profile(
+    profile: TaskProfile,
+    score: int,
+) -> bool:
+    real_frameworks = [
+        framework
+        for framework in profile.frameworks
+        if (
+            framework
+            and framework.strip().lower()
+            not in {
+                "none",
+                "no framework",
+                "n/a",
+            }
+        )
+    ]
+
+    return (
+        score <= 8
+        and profile.complexity <= 3
+        and profile.number_of_components <= 3
+        and len(profile.languages) <= 1
+        and not real_frameworks
+        and not profile.requires_database
+        and not profile.requires_debugging
+    )
+
+
+def _automatic_mode(
+    profile: TaskProfile,
+    score: int,
+) -> ExecutionMode:
+    if _is_simple_profile(
+        profile,
+        score,
+    ):
+        return "instant"
+
+    if score <= 11:
+        return "quick"
+
+    if score <= 17:
+        return "balanced"
+
+    return "full"
+
+
+def _lead_model_for_mode(
+    execution_mode: ExecutionMode,
+    participating_models: tuple[
+        ModelConfig,
+        ...,
+    ],
+) -> ModelConfig:
+    if execution_mode in {
+        "instant",
+        "quick",
+    }:
+        return participating_models[0]
+
+    if execution_mode == "custom":
+        return participating_models[0]
+
+    return get_model("qwen_balanced")
+
+
+def _routing_reason(
+    execution_mode: ExecutionMode,
+    automatically_selected: bool,
+    participating_models: tuple[
+        ModelConfig,
+        ...,
+    ],
+) -> str:
+    selection_type = (
+        "automatically selected"
+        if automatically_selected
+        else "selected by the user"
+    )
+
+    model_names = ", ".join(
+        model.display_name
+        for model in participating_models
+    )
+
+    if execution_mode == "instant":
+        return (
+            f"Instant mode was {selection_type}. "
+            "One lightweight coding model generates "
+            "the solution without ensemble review."
+        )
+
+    if execution_mode == "quick":
+        return (
+            f"Quick mode was {selection_type}. "
+            f"Fast candidates: {model_names}."
+        )
+
+    if execution_mode == "balanced":
+        return (
+            f"Balanced mode was {selection_type}. "
+            f"Model team: {model_names}."
+        )
+
+    if execution_mode == "custom":
+        return (
+            "Custom mode was selected by the user. "
+            f"Selected model team: {model_names}."
+        )
+
+    return (
+        f"Full mode was {selection_type}. "
+        f"Four coding models run simultaneously: "
+        f"{model_names}."
+    )
+
+
+def route_model(
+    profile: TaskProfile,
+    requested_mode: (
+        RequestedExecutionMode | None
+    ) = "auto",
+    selected_model_ids: (
+        list[str] | tuple[str, ...] | None
+    ) = None,
+) -> RoutingDecision:
+    score = calculate_routing_score(
+        profile
+    )
+
+    normalized_mode = (
+        requested_mode or "auto"
+    )
+
+    valid_modes = {
+        "auto",
+        "instant",
+        "quick",
+        "balanced",
+        "full",
+        "custom",
+    }
+
+    if normalized_mode not in valid_modes:
+        raise ValueError(
+            "Unknown execution mode: "
+            f"{normalized_mode}"
+        )
+
+    automatically_selected = (
+        normalized_mode == "auto"
+    )
+
+    if automatically_selected:
+        execution_mode = _automatic_mode(
+            profile,
+            score,
+        )
+    else:
+        execution_mode = normalized_mode
+
+    participating_models = tuple(
+        get_ensemble_models(
+            mode=execution_mode,
+            custom_model_ids=(
+                selected_model_ids
+            ),
+        )
+    )
+
+    if not participating_models:
+        raise ValueError(
+            "No models were selected."
+        )
+
+    lead_model = _lead_model_for_mode(
+        execution_mode,
+        participating_models,
+    )
+
+    return RoutingDecision(
+        selected_model=lead_model,
+        participating_models=(
+            participating_models
+        ),
+        execution_mode=execution_mode,
+        score=score,
+        reason=_routing_reason(
+            execution_mode,
+            automatically_selected,
+            participating_models,
+        ),
+        automatically_selected=(
+            automatically_selected
+        ),
+    )
+
+============================================================
+FILE: C:\Users\chiru\OneDrive\Desktop\minor\multi-model-coding-agent\edit_orchestrator.py
+============================================================
+
+from __future__ import annotations
+
+import shutil
+import uuid
+from dataclasses import (
+    dataclass,
+    field,
+)
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from agents.debugger import DebuggerAgent
+from agents.project_editor import (
+    apply_project_edit,
+    create_project_edit,
+    read_project_for_editing,
+)
+from agents.test_repairer import (
+    TestRepairAgent,
+)
+from agents.tester import (
+    generate_tests,
+    read_project_files,
+    save_tests,
+)
+from execution.executor import (
+    DockerExecutor,
+    ExecutionResult,
+)
+from models.registry import (
+    get_debugger_model,
+    get_testing_model,
+)
+from ollama_client import (
+    validate_installed_models,
+)
+from validation.static_validator import (
+    validate_project,
+)
+
+
+ProgressCallback = Callable[
+    [str, str],
+    None,
+]
+
+
+@dataclass(frozen=True)
+class EditPipelineEvent:
+    stage: str
+    message: str
+
+
+@dataclass
+class EditPipelineResult:
+    success: bool
+    status: str
+
+    project_directory: str | None = None
+
+    model_id: str | None = None
+
+    edit_summary: list[str] = field(
+        default_factory=list
+    )
+
+    updated_files: list[str] = field(
+        default_factory=list
+    )
+
+    deleted_files: list[str] = field(
+        default_factory=list
+    )
+
+    test_files: list[str] = field(
+        default_factory=list
+    )
+
+    test_cases: list[str] = field(
+        default_factory=list
+    )
+
+    debugger_attempts: int = 0
+    test_repair_attempts: int = 0
+
+    execution_stdout: str = ""
+    execution_stderr: str = ""
+
+    error: str | None = None
+
+    events: list[
+        EditPipelineEvent
+    ] = field(
+        default_factory=list
+    )
+
+
+class ProjectEditOrchestrator:
+    def __init__(
+        self,
+        model_id: str,
+        max_debug_attempts: int = 2,
+        max_test_repair_attempts: int = 2,
+        progress_callback: (
+            ProgressCallback | None
+        ) = None,
+    ) -> None:
+        clean_model_id = model_id.strip()
+
+        if not clean_model_id:
+            raise ValueError(
+                "An editing model is required."
+            )
+
+        if max_debug_attempts < 0:
+            raise ValueError(
+                "max_debug_attempts cannot "
+                "be negative."
+            )
+
+        if max_test_repair_attempts < 0:
+            raise ValueError(
+                "max_test_repair_attempts cannot "
+                "be negative."
+            )
+
+        self.model_id = clean_model_id
+
+        self.max_debug_attempts = (
+            max_debug_attempts
+        )
+
+        self.max_test_repair_attempts = (
+            max_test_repair_attempts
+        )
+
+        self.progress_callback = (
+            progress_callback
+        )
+
+        self.events: list[
+            EditPipelineEvent
+        ] = []
+
+    def run(
+        self,
+        original_requirement: str,
+        edit_instruction: str,
+        source_project_directory: str | Path,
+    ) -> EditPipelineResult:
+        self.events = []
+
+        project_directory: Path | None = None
+
+        edit_summary: list[str] = []
+        updated_files: list[str] = []
+        deleted_files: list[str] = []
+
+        test_files: list[str] = []
+        test_cases: list[str] = []
+
+        debugger_attempts = 0
+        test_repair_attempts = 0
+
+        execution_stdout = ""
+        execution_stderr = ""
+
+        def finish(
+            success: bool,
+            status: str,
+            error: str | None = None,
+        ) -> EditPipelineResult:
+            return EditPipelineResult(
+                success=success,
+                status=status,
+                project_directory=(
+                    str(project_directory)
+                    if project_directory
+                    else None
+                ),
+                model_id=self.model_id,
+                edit_summary=list(
+                    edit_summary
+                ),
+                updated_files=list(
+                    updated_files
+                ),
+                deleted_files=list(
+                    deleted_files
+                ),
+                test_files=list(
+                    test_files
+                ),
+                test_cases=list(
+                    test_cases
+                ),
+                debugger_attempts=(
+                    debugger_attempts
+                ),
+                test_repair_attempts=(
+                    test_repair_attempts
+                ),
+                execution_stdout=(
+                    execution_stdout
+                ),
+                execution_stderr=(
+                    execution_stderr
+                ),
+                error=error,
+                events=list(self.events),
+            )
+
+        clean_requirement = (
+            original_requirement.strip()
+        )
+
+        clean_instruction = (
+            edit_instruction.strip()
+        )
+
+        if not clean_requirement:
+            return finish(
+                success=False,
+                status="invalid_requirement",
+                error=(
+                    "The original project "
+                    "requirement is empty."
+                ),
+            )
+
+        if not clean_instruction:
+            return finish(
+                success=False,
+                status="invalid_edit_instruction",
+                error=(
+                    "The edit instruction "
+                    "cannot be empty."
+                ),
+            )
+
+        source_directory = Path(
+            source_project_directory
+        ).resolve()
+
+        if not source_directory.is_dir():
+            return finish(
+                success=False,
+                status="project_not_found",
+                error=(
+                    "The source project directory "
+                    "does not exist."
+                ),
+            )
+
+        combined_requirement = (
+            f"{clean_requirement}\n\n"
+            "PROJECT UPDATE:\n"
+            f"{clean_instruction}"
+        )
+
+        try:
+            self._emit(
+                "edit_model_validation",
+                (
+                    "Checking that the selected "
+                    "editing model is installed..."
+                ),
+            )
+
+            validate_installed_models(
+                [self.model_id]
+            )
+
+            self._emit(
+                "edit_model_ready",
+                (
+                    f"Editing model "
+                    f"{self.model_id} is available."
+                ),
+            )
+
+            project_directory = (
+                self._create_edit_workspace(
+                    source_directory
+                )
+            )
+
+            self._emit(
+                "edit_workspace_created",
+                (
+                    "Created a safe project copy. "
+                    "The previous version remains "
+                    "unchanged."
+                ),
+            )
+
+            self._emit(
+                "edit_project_reading",
+                (
+                    "Reading the existing "
+                    "project files..."
+                ),
+            )
+
+            project_files = (
+                read_project_for_editing(
+                    project_directory
+                )
+            )
+
+            self._emit(
+                "edit_generation",
+                (
+                    "Applying the requested update "
+                    f"with {self.model_id}..."
+                ),
+            )
+
+            edit_artifact = (
+                create_project_edit(
+                    original_requirement=(
+                        clean_requirement
+                    ),
+                    edit_instruction=(
+                        clean_instruction
+                    ),
+                    project_files=(
+                        project_files
+                    ),
+                    model_id=self.model_id,
+                )
+            )
+
+            applied_edit = apply_project_edit(
+                artifact=edit_artifact,
+                project_directory=(
+                    project_directory
+                ),
+            )
+
+            edit_summary = list(
+                edit_artifact.summary
+            )
+
+            updated_files = list(
+                applied_edit.updated_files
+            )
+
+            deleted_files = list(
+                applied_edit.deleted_files
+            )
+
+            self._emit(
+                "edit_applied",
+                (
+                    "Applied the project update "
+                    f"to {len(updated_files)} "
+                    "file(s)."
+                ),
+            )
+
+            testing_model = (
+                get_testing_model()
+            )
+
+            testing_model_id = (
+                testing_model.model_id
+            )
+
+            validate_installed_models(
+                [testing_model_id]
+            )
+
+            self._emit(
+                "edit_test_generation",
+                (
+                    "Generating tests for the "
+                    "updated project with "
+                    f"{testing_model_id}..."
+                ),
+            )
+
+            application_files = (
+                read_project_files(
+                    project_directory
+                )
+            )
+
+            test_artifact = generate_tests(
+                requirement=(
+                    combined_requirement
+                ),
+                project_files=(
+                    application_files
+                ),
+                model_id=testing_model_id,
+            )
+
+            save_tests(
+                artifact=test_artifact,
+                project_directory=(
+                    project_directory
+                ),
+            )
+
+            test_files = [
+                test_file.path
+                for test_file in (
+                    test_artifact.files
+                )
+            ]
+
+            test_cases = list(
+                test_artifact.test_cases
+            )
+
+            self._emit(
+                "edit_tests_saved",
+                (
+                    "Generated and reviewed "
+                    f"{len(test_files)} "
+                    "test file(s)."
+                ),
+            )
+
+            executor = DockerExecutor()
+
+            debugger_model = (
+                get_debugger_model()
+            )
+
+            validate_installed_models(
+                [debugger_model.model_id]
+            )
+
+            debugger = DebuggerAgent(
+                model_id=(
+                    debugger_model.model_id
+                )
+            )
+
+            test_repairer = (
+                TestRepairAgent(
+                    model_id=(
+                        testing_model_id
+                    )
+                )
+            )
+
+            while True:
+                self._emit(
+                    "edit_static_validation",
+                    (
+                        "Checking updated Python "
+                        "source syntax..."
+                    ),
+                )
+
+                validation = (
+                    validate_project(
+                        project_directory
+                    )
+                )
+
+                if validation.issues:
+                    issue_text = (
+                        self
+                        ._format_validation_issues(
+                            validation.issues
+                        )
+                    )
+
+                    self._emit(
+                        "edit_static_validation_failed",
+                        issue_text,
+                    )
+
+                    return finish(
+                        success=False,
+                        status=(
+                            "static_validation_failed"
+                        ),
+                        error=issue_text,
+                    )
+
+                self._emit(
+                    "edit_static_validation_passed",
+                    (
+                        "Updated project passed "
+                        "static validation."
+                    ),
+                )
+
+                self._emit(
+                    "edit_docker_execution",
+                    (
+                        "Running updated project "
+                        "tests inside Docker..."
+                    ),
+                )
+
+                execution = executor.execute(
+                    project_directory
+                )
+
+                execution_stdout = (
+                    execution.stdout
+                )
+
+                execution_stderr = (
+                    execution.stderr
+                )
+
+                if execution.tests_passed:
+                    self._emit(
+                        "edit_completed",
+                        (
+                            "Project update completed. "
+                            "All tests passed."
+                        ),
+                    )
+
+                    return finish(
+                        success=True,
+                        status="completed",
+                    )
+
+                if execution.infrastructure_failed:
+                    error_message = (
+                        self
+                        ._format_execution_failure(
+                            execution
+                        )
+                    )
+
+                    self._emit(
+                        "edit_execution_error",
+                        error_message,
+                    )
+
+                    return finish(
+                        success=False,
+                        status=(
+                            "execution_error"
+                        ),
+                        error=error_message,
+                    )
+
+                failure_output = (
+                    self
+                    ._format_execution_failure(
+                        execution
+                    )
+                )
+
+                likely_test_defect = (
+                    self
+                    ._is_likely_test_defect(
+                        execution
+                    )
+                )
+
+                if (
+                    likely_test_defect
+                    and test_repair_attempts
+                    < self
+                    .max_test_repair_attempts
+                ):
+                    test_repair_attempts += 1
+
+                    self._emit(
+                        "edit_test_repair",
+                        (
+                            "Repairing generated "
+                            f"tests, attempt "
+                            f"{test_repair_attempts}/"
+                            f"{self.max_test_repair_attempts}..."
+                        ),
+                    )
+
+                    try:
+                        repair_result = (
+                            test_repairer.repair(
+                                requirement=(
+                                    combined_requirement
+                                ),
+                                project_directory=(
+                                    project_directory
+                                ),
+                                test_output=(
+                                    failure_output
+                                ),
+                            )
+                        )
+
+                        repaired_paths = (
+                            test_repairer
+                            .apply_repairs(
+                                project_directory=(
+                                    project_directory
+                                ),
+                                repair_result=(
+                                    repair_result
+                                ),
+                            )
+                        )
+
+                        repaired_names = ", ".join(
+                            path.relative_to(
+                                project_directory
+                            ).as_posix()
+                            for path in repaired_paths
+                        )
+
+                        self._emit(
+                            "edit_tests_repaired",
+                            (
+                                "Corrected test files: "
+                                f"{repaired_names}. "
+                                f"{repair_result.explanation}"
+                            ),
+                        )
+
+                        continue
+
+                    except Exception as error:
+                        self._emit(
+                            "edit_test_repair_failed",
+                            str(error),
+                        )
+
+                        if (
+                            test_repair_attempts
+                            < self
+                            .max_test_repair_attempts
+                        ):
+                            continue
+
+                if (
+                    debugger_attempts
+                    >= self.max_debug_attempts
+                ):
+                    self._emit(
+                        "edit_debug_limit_reached",
+                        (
+                            "Maximum editing debugger "
+                            "attempts reached."
+                        ),
+                    )
+
+                    return finish(
+                        success=False,
+                        status="tests_failed",
+                        error=(
+                            "The updated project tests "
+                            "still fail after repair."
+                        ),
+                    )
+
+                debugger_attempts += 1
+
+                self._emit(
+                    "edit_debugging",
+                    (
+                        "Debugging updated source, "
+                        f"attempt "
+                        f"{debugger_attempts}/"
+                        f"{self.max_debug_attempts} "
+                        f"using "
+                        f"{debugger_model.model_id}..."
+                    ),
+                )
+
+                debug_result = debugger.debug(
+                    requirement=(
+                        combined_requirement
+                    ),
+                    project_directory=(
+                        project_directory
+                    ),
+                    test_output=(
+                        failure_output
+                    ),
+                )
+
+                debugger.apply_fixes(
+                    project_directory=(
+                        project_directory
+                    ),
+                    debug_result=(
+                        debug_result
+                    ),
+                )
+
+                corrected_names = ", ".join(
+                    debugged_file.path
+                    for debugged_file in (
+                        debug_result.files
+                    )
+                )
+
+                self._emit(
+                    "edit_correction_applied",
+                    (
+                        "Corrected updated source "
+                        f"files: {corrected_names}"
+                    ),
+                )
+
+        except Exception as error:
+            self._emit(
+                "edit_pipeline_error",
+                str(error),
+            )
+
+            return finish(
+                success=False,
+                status="pipeline_error",
+                error=str(error),
+            )
+
+    def _create_edit_workspace(
+        self,
+        source_directory: Path,
+    ) -> Path:
+        run_id = (
+            datetime.now().strftime(
+                "%Y%m%d-%H%M%S"
+            )
+            + "-edit-"
+            + uuid.uuid4().hex[:8]
+        )
+
+        destination = Path(
+            "generated",
+            "runs",
+            run_id,
+        ).resolve()
+
+        if destination.exists():
+            raise ValueError(
+                "Edit workspace already exists: "
+                f"{destination}"
+            )
+
+        destination.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        shutil.copytree(
+            source_directory,
+            destination,
+        )
+
+        return destination
+
+    @staticmethod
+    def _is_likely_test_defect(
+        execution: ExecutionResult,
+    ) -> bool:
+        output = (
+            f"{execution.stdout}\n"
+            f"{execution.stderr}"
+        ).lower()
+
+        test_markers = (
+            "tests/",
+            "tests\\",
+            "test_",
+        )
+
+        defect_markers = (
+            "fixture not found",
+            "captured is not defined",
+            "dontreadfrominput",
+            "reading from stdin",
+            "systemexit",
+            "incorrect expected",
+            "invalid test",
+            "collection error",
+            "error collecting",
+        )
+
+        has_test_location = any(
+            marker in output
+            for marker in test_markers
+        )
+
+        has_defect_marker = any(
+            marker in output
+            for marker in defect_markers
+        )
+
+        return (
+            has_test_location
+            and has_defect_marker
+        )
+
+    @staticmethod
+    def _format_validation_issues(
+        issues: list[object],
+    ) -> str:
+        formatted: list[str] = []
+
+        for issue in issues:
+            file_name = getattr(
+                issue,
+                "file",
+                getattr(
+                    issue,
+                    "file_path",
+                    "unknown",
+                ),
+            )
+
+            line = getattr(
+                issue,
+                "line",
+                0,
+            )
+
+            column = getattr(
+                issue,
+                "column",
+                0,
+            )
+
+            message = getattr(
+                issue,
+                "message",
+                str(issue),
+            )
+
+            formatted.append(
+                f"{file_name}:"
+                f"{line}:"
+                f"{column}: "
+                f"{message}"
+            )
+
+        return "\n".join(formatted)
+
+    @staticmethod
+    def _format_execution_failure(
+        execution: ExecutionResult,
+    ) -> str:
+        sections: list[str] = []
+
+        if execution.stdout.strip():
+            sections.append(
+                execution.stdout.strip()
+            )
+
+        if execution.stderr.strip():
+            sections.append(
+                execution.stderr.strip()
+            )
+
+        if not sections:
+            return (
+                "Tests failed without producing "
+                "output."
+            )
+
+        return "\n\n".join(sections)
+
+    def _emit(
+        self,
+        stage: str,
+        message: str,
+    ) -> None:
+        event = EditPipelineEvent(
+            stage=stage,
+            message=message,
+        )
+
+        self.events.append(event)
+
+        if self.progress_callback:
+            self.progress_callback(
+                stage,
+                message,
+            )

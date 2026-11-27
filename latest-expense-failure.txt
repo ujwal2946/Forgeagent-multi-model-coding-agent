@@ -1,0 +1,309 @@
+{
+    "job_id":  "cc492cd871624d399f6c8f21bd4ea954",
+    "prompt":  "Create a Python command-line expense tracker. Users must be able to add, list and delete expenses. Store expenses in JSON, validate invalid amounts and include automated tests.",
+    "status":  "failed",
+    "current_stage":  "tests_failed",
+    "current_message":  "Project generation did not complete.",
+    "created_at":  null,
+    "updated_at":  null,
+    "success":  false,
+    "requested_execution_mode":  "full",
+    "requested_models":  [
+
+                         ],
+    "execution_mode":  "full",
+    "selected_model":  "qwen2.5-coder:3b",
+    "selected_model_name":  "Qwen 2.5 Coder 3B",
+    "routing_reason":  "Full mode was selected by the user. Participating coding models: Qwen 2.5 Coder 3B, DeepSeek Coder 1.3B, Granite Code 3B Instruct, StarCoder2 3B. At most two models run at once to fit local resources.",
+    "selection_reason":  "Selected the valid candidate with the strongest deterministic score.",
+    "participating_models":  [
+                                 "qwen2.5-coder:3b",
+                                 "deepseek-coder:1.3b",
+                                 "granite-code:3b-instruct",
+                                 "starcoder2:3b"
+                             ],
+    "model_candidates":  [
+                             {
+                                 "model_id":  "qwen2.5-coder:3b",
+                                 "display_name":  "Qwen 2.5 Coder 3B",
+                                 "provider":  "Alibaba",
+                                 "role":  "Lead coding candidate",
+                                 "success":  true,
+                                 "duration_seconds":  118.03,
+                                 "validation_score":  102,
+                                 "validation_issues":  [
+
+                                                       ],
+                                 "files":  [
+
+                                           ],
+                                 "error":  null,
+                                 "failure_type":  null,
+                                 "recovery_model_id":  "phi4-mini",
+                                 "recovery_attempts":  1
+                             },
+                             {
+                                 "model_id":  "deepseek-coder:1.3b",
+                                 "display_name":  "DeepSeek Coder 1.3B",
+                                 "provider":  "DeepSeek",
+                                 "role":  "Alternative coding candidate",
+                                 "success":  false,
+                                 "duration_seconds":  60.55,
+                                 "validation_score":  2,
+                                 "validation_issues":  [
+                                                           "Required JSON expense persistence is incomplete: read and write expense data through a JSON file."
+                                                       ],
+                                 "files":  [
+
+                                           ],
+                                 "error":  "Candidate failed deterministic validation.",
+                                 "failure_type":  "validation",
+                                 "recovery_model_id":  null,
+                                 "recovery_attempts":  0
+                             },
+                             {
+                                 "model_id":  "granite-code:3b-instruct",
+                                 "display_name":  "Granite Code 3B Instruct",
+                                 "provider":  "IBM",
+                                 "role":  "Architecture and coding candidate",
+                                 "success":  false,
+                                 "duration_seconds":  51.91,
+                                 "validation_score":  2,
+                                 "validation_issues":  [
+                                                           "Python syntax error in src/expense_tracker.py: invalid syntax (line 1)",
+                                                           "Required JSON expense persistence is incomplete: read and write expense data through a JSON file."
+                                                       ],
+                                 "files":  [
+
+                                           ],
+                                 "error":  "Candidate failed deterministic validation.",
+                                 "failure_type":  "validation",
+                                 "recovery_model_id":  null,
+                                 "recovery_attempts":  0
+                             },
+                             {
+                                 "model_id":  "starcoder2:3b",
+                                 "display_name":  "StarCoder2 3B",
+                                 "provider":  "BigCode",
+                                 "role":  "Multi-language coding candidate",
+                                 "success":  false,
+                                 "duration_seconds":  32.62,
+                                 "validation_score":  0,
+                                 "validation_issues":  [
+
+                                                       ],
+                                 "files":  [
+
+                                           ],
+                                 "error":  "The model artifact does not contain a valid files list.",
+                                 "failure_type":  "generation",
+                                 "recovery_model_id":  null,
+                                 "recovery_attempts":  0
+                             }
+                         ],
+    "project_directory":  "C:\\Users\\chiru\\OneDrive\\Desktop\\minor\\multi-model-coding-agent\\generated\\runs\\20261031-102847-95308322",
+    "debugger_attempts":  2,
+    "test_repair_attempts":  1,
+    "implementation_steps":  [
+                                 "1. Set up the project structure with necessary files.",
+                                 "2. Implement the Expense class to represent individual expenses.",
+                                 "3. Create the ExpenseManager class to handle adding, listing, and deleting expenses.",
+                                 "4. Develop the ExpenseValidator class to validate expense amounts.",
+                                 "5. Integrate the ExpenseManager and ExpenseValidator into the ExpenseTracker class.",
+                                 "6. Write unit tests for the Expense, ExpenseManager, and ExpenseValidator classes.",
+                                 "7. Implement automated testing using a testing framework like pytest.",
+                                 "8. Handle edge cases such as invalid amounts and empty lists.",
+                                 "9. Document the project and provide usage instructions."
+                             ],
+    "files":  [
+                  {
+                      "path":  "expense_tracker.py",
+                      "content":  "import json\n\nclass Expense:\n    def __init__(self, amount, description):\n        self.amount = amount\n        self.description = description\n\nclass ExpenseManager:\n    def __init__(self):\n        self.expenses = []\n\n    def add_expense(self, expense):\n        self.expenses.append(expense)\n\n    def list_expenses(self):\n        for expense in self.expenses:\n            print(f\u0027Amount: {expense.amount} - {expense.description}\u0027)\n\n    def delete_expense(self, description):\n        self.expenses = [expense for expense in self.expenses if expense.description != description]\n\nclass ExpenseValidator:\n    @staticmethod\n    def validate_amount(amount):\n        try:\n            amount = float(amount)\n            return amount \u003e 0\n        except ValueError:\n            return False\n\nclass ExpenseTracker:\n    def __init__(self, filename=\u0027expenses.json\u0027):\n        self.filename = filename\n        self.expenses = []\n\n    def add_expense(self, amount, description):\n        if ExpenseValidator.validate_amount(amount):\n            expense = Expense(amount, description)\n            self.expenses.append(expense)\n            self.save_expenses()\n            print(f\u0027Expense added: {amount} - {description}\u0027)\n        else:\n            print(\u0027Invalid amount. Expense not added.\u0027)\n\n    def list_expenses(self):\n        if not self.expenses:\n            print(\u0027No expenses to list.\u0027)\n        else:\n            for expense in self.expenses:\n                print(f\u0027Amount: {expense.amount} - {expense.description}\u0027)\n\n    def save_expenses(self):\n        with open(self.filename, \u0027w\u0027) as file:\n            json.dump([{\u0027amount\u0027: expense.amount, \u0027description\u0027: expense.description} for expense in self.expenses], file)\n\n    def load_expenses(self):\n        try:\n            with open(self.filename, \u0027r\u0027) as file:\n                self.expenses = json.load(file)\n        except (FileNotFoundError, json.JSONDecodeError):\n            self.expenses = []\n\ntracker = ExpenseTracker()\ntracker.load_expenses()\n\n# Example usage:\n# tracker.add_expense(100.50, \u0027Groceries\u0027)\n# tracker.add_expense(\u0027invalid\u0027, \u0027Invalid amount\u0027)\n# tracker.list_expenses()\n# tracker.delete_expense(\u0027Groceries\u0027)\n# tracker.list_expenses()",
+                      "language":  "python"
+                  },
+                  {
+                      "path":  "tests/test_expense_tracker.py",
+                      "content":  "import pytest\nfrom expense_tracker import ExpenseTracker, ExpenseValidator\nfrom unittest.mock import patch, MagicMock\nimport json\nimport os\n\n@pytest.fixture\ndef tmp_path(tmp_path_factory):\n    return tmp_path_factory.mktemp(\u0027test_expense_tracker\u0027)\n\n@pytest.fixture\ndef expense_tracker(tmp_path):\n    tracker = ExpenseTracker(filename=os.path.join(tmp_path, \u0027expenses.json\u0027))\n    tracker.load_expenses()\n    return tracker\n\n@pytest.fixture\ndef expense_validator(tmp_path):\n    return ExpenseValidator\n\n@pytest.mark.parametrize(\u0027amount, description, expected\u0027, [\n    (\u0027100.50\u0027, \u0027Groceries\u0027, True),\n    (\u0027invalid\u0027, \u0027Invalid amount\u0027, False),\n    (\u00270\u0027, \u0027Zero amount\u0027, False),\n    (\u0027-50\u0027, \u0027Negative amount\u0027, False),\n    (\u0027\u0027, \u0027Empty amount\u0027, False),\n])\ndef test_expense_validator_validate_amount(amount, description, expected, expense_validator):\n    result = expense_validator.validate_amount(amount)\n    assert result == expected\n\n@pytest.mark.parametrize(\u0027amount, description, expected\u0027, [\n    (\u0027100.50\u0027, \u0027Groceries\u0027, True),\n    (\u0027invalid\u0027, \u0027Invalid amount\u0027, False),\n    (\u00270\u0027, \u0027Zero amount\u0027, False),\n    (\u0027-50\u0027, \u0027Negative amount\u0027, False),\n    (\u0027\u0027, \u0027Empty amount\u0027, False),\n])\ndef test_expense_tracker_add_expense(amount, description, expected, expense_tracker, expense_validator):\n    if expense_validator.validate_amount(amount):\n        result = expense_tracker.add_expense(amount, description)\n        assert result == expected\n    else:\n        result = expense_tracker.add_expense(amount, description)\n        assert result == expected\n\n@pytest.mark.parametrize(\u0027description, expected\u0027, [\n    (\u0027Groceries\u0027, True),\n    (\u0027\u0027, False),\n])\ndef test_expense_tracker_list_expenses(description, expected, expense_tracker):\n    if expected:\n        expense_tracker.add_expense(100.50, description)\n        expense_tracker.list_expenses()\n        assert True\n    else:\n        expense_tracker.list_expenses()\n        assert True\n\n@pytest.mark.parametrize(\u0027description, expected\u0027, [\n    (\u0027Groceries\u0027, True),\n    (\u0027\u0027, False),\n])\ndef test_expense_tracker_delete_expense(description, expected, expense_tracker):\n    if expected:\n        expense_tracker.add_expense(100.50, description)\n        expense_tracker.delete_expense(description)\n        expense_tracker.list_expenses()\n        assert True\n    else:\n        expense_tracker.delete_expense(description)\n        expense_tracker.list_expenses()\n        assert True\n\n@pytest.mark.parametrize(\u0027amount, description, expected\u0027, [\n    (\u0027100.50\u0027, \u0027Groceries\u0027, True),\n    (\u0027invalid\u0027, \u0027Invalid amount\u0027, False),\n    (\u00270\u0027, \u0027Zero amount\u0027, False),\n    (\u0027-50\u0027, \u0027Negative amount\u0027, False),\n    (\u0027\u0027, \u0027Empty amount\u0027, False),\n])\ndef test_expense_tracker_save_expenses(amount, description, expected, expense_tracker, expense_validator):\n    if expense_validator.validate_amount(amount):\n        expense_tracker.add_expense(amount, description)\n        expense_tracker.save_expenses()\n        with open(os.path.join(expense_tracker.filename), \u0027r\u0027) as file:\n            data = json.load(file)\n        assert len(data) == 1\n        assert data[0][\u0027amount\u0027] == float(amount)\n        assert data[0][\u0027description\u0027] == description\n    else:\n        expense_tracker.add_expense(amount, description)\n        expense_tracker.save_expenses()\n        with open(os.path.join(expense_tracker.filename), \u0027r\u0027) as file:\n            data = json.load(file)\n        assert len(data) == 0\n\n@pytest.mark.parametrize(\u0027amount, description, expected\u0027, [\n    (\u0027100.50\u0027, \u0027Groceries\u0027, True),\n    (\u0027invalid\u0027, \u0027Invalid amount\u0027, False),\n    (\u00270\u0027, \u0027Zero amount\u0027, False),\n    (\u0027-50\u0027, \u0027Negative amount\u0027, False),\n    (\u0027\u0027, \u0027Empty amount\u0027, False),\n])\ndef test_expense_tracker_load_expenses(amount, description, expected, expense_tracker, expense_validator):\n    if expense_validator.validate_amount(amount):\n        expense_tracker.add_expense(amount, description)\n        expense_tracker.save_expenses()\n        expense_tracker.load_expenses()\n        assert True\n    else:\n        expense_tracker.add_expense(amount, description)\n        expense_tracker.save_expenses()\n        expense_tracker.load_expenses()\n        assert True\n",
+                      "language":  "python"
+                  }
+              ],
+    "events":  [
+                   {
+                       "stage":  "requirement_analysis",
+                       "message":  "Analyzing the user requirement..."
+                   },
+                   {
+                       "stage":  "model_routing",
+                       "message":  "Calculating complexity and selecting execution mode..."
+                   },
+                   {
+                       "stage":  "model_validation",
+                       "message":  "Checking that selected models are installed..."
+                   },
+                   {
+                       "stage":  "model_validation_passed",
+                       "message":  "All selected models are available in Ollama."
+                   },
+                   {
+                       "stage":  "execution_mode_selected",
+                       "message":  "Execution mode: full. User selection. Routing score: 12."
+                   },
+                   {
+                       "stage":  "model_roster",
+                       "message":  "Participating model team: qwen2.5-coder:3b, deepseek-coder:1.3b, granite-code:3b-instruct, starcoder2:3b"
+                   },
+                   {
+                       "stage":  "lead_model_selected",
+                       "message":  "Lead planner: qwen2.5-coder:3b. Full mode was selected by the user. Participating coding models: Qwen 2.5 Coder 3B, DeepSeek Coder 1.3B, Granite Code 3B Instruct, StarCoder2 3B. At most two models run at once to fit local resources."
+                   },
+                   {
+                       "stage":  "planning",
+                       "message":  "Creating the implementation plan..."
+                   },
+                   {
+                       "stage":  "parallel_generation",
+                       "message":  "Starting 4 full-mode participating candidate models. At most two models run at once; additional candidates wait in a second batch..."
+                   },
+                   {
+                       "stage":  "candidate_failed",
+                       "message":  "Qwen 2.5 Coder 3B failed: Candidate failed deterministic validation."
+                   },
+                   {
+                       "stage":  "candidate_failed",
+                       "message":  "DeepSeek Coder 1.3B failed: Candidate failed deterministic validation."
+                   },
+                   {
+                       "stage":  "candidate_failed",
+                       "message":  "StarCoder2 3B failed: The model artifact does not contain a valid files list."
+                   },
+                   {
+                       "stage":  "candidate_failed",
+                       "message":  "Granite Code 3B Instruct failed: Candidate failed deterministic validation."
+                   },
+                   {
+                       "stage":  "candidate_recovered",
+                       "message":  "Qwen 2.5 Coder 3B completed in 118.03s with score 102."
+                   },
+                   {
+                       "stage":  "candidate_selected",
+                       "message":  "Selected Qwen 2.5 Coder 3B (qwen2.5-coder:3b). Selected the valid candidate with the strongest deterministic score."
+                   },
+                   {
+                       "stage":  "code_saved",
+                       "message":  "Saved the selected candidate with 1 application file(s)."
+                   },
+                   {
+                       "stage":  "code_preview_ready",
+                       "message":  "Code preview is ready with 1 file(s). Tests and verification are continuing in the background."
+                   },
+                   {
+                       "stage":  "test_generation",
+                       "message":  "Generating and reviewing tests with qwen2.5-coder:3b..."
+                   },
+                   {
+                       "stage":  "tests_saved",
+                       "message":  "Generated and reviewed 1 test file(s)."
+                   },
+                   {
+                       "stage":  "code_preview_ready",
+                       "message":  "Code preview is ready with 2 file(s). Tests and verification are continuing in the background."
+                   },
+                   {
+                       "stage":  "static_validation",
+                       "message":  "Checking generated Python syntax..."
+                   },
+                   {
+                       "stage":  "static_validation_passed",
+                       "message":  "Static validation passed."
+                   },
+                   {
+                       "stage":  "docker_execution",
+                       "message":  "Running tests securely inside Docker..."
+                   },
+                   {
+                       "stage":  "test_failure_classified",
+                       "message":  "Failure may be inside generated tests. Application source remains protected."
+                   },
+                   {
+                       "stage":  "test_repairing",
+                       "message":  "Starting test repair attempt 1/3 using qwen2.5-coder:3b..."
+                   },
+                   {
+                       "stage":  "tests_repaired",
+                       "message":  "Test Repair Agent corrected: tests/test_expense_tracker.py. "
+                   },
+                   {
+                       "stage":  "static_validation",
+                       "message":  "Checking generated Python syntax..."
+                   },
+                   {
+                       "stage":  "static_validation_passed",
+                       "message":  "Static validation passed."
+                   },
+                   {
+                       "stage":  "docker_execution",
+                       "message":  "Running tests securely inside Docker..."
+                   },
+                   {
+                       "stage":  "source_failure_classified",
+                       "message":  "Tests appear structurally valid. Starting application source diagnosis."
+                   },
+                   {
+                       "stage":  "debugging",
+                       "message":  "Starting source debugging attempt 1/2 using phi4-mini..."
+                   },
+                   {
+                       "stage":  "debugger_noop",
+                       "message":  "Source Debugger returned no source changes; the result is nonfatal."
+                   },
+                   {
+                       "stage":  "static_validation",
+                       "message":  "Checking generated Python syntax..."
+                   },
+                   {
+                       "stage":  "static_validation_passed",
+                       "message":  "Static validation passed."
+                   },
+                   {
+                       "stage":  "docker_execution",
+                       "message":  "Running tests securely inside Docker..."
+                   },
+                   {
+                       "stage":  "source_failure_classified",
+                       "message":  "Tests appear structurally valid. Starting application source diagnosis."
+                   },
+                   {
+                       "stage":  "debugging",
+                       "message":  "Starting source debugging attempt 2/2 using phi4-mini..."
+                   },
+                   {
+                       "stage":  "debugger_noop",
+                       "message":  "Source Debugger returned no source changes; the result is nonfatal."
+                   },
+                   {
+                       "stage":  "static_validation",
+                       "message":  "Checking generated Python syntax..."
+                   },
+                   {
+                       "stage":  "static_validation_passed",
+                       "message":  "Static validation passed."
+                   },
+                   {
+                       "stage":  "docker_execution",
+                       "message":  "Running tests securely inside Docker..."
+                   },
+                   {
+                       "stage":  "source_failure_classified",
+                       "message":  "Tests appear structurally valid. Starting application source diagnosis."
+                   },
+                   {
+                       "stage":  "debug_limit_reached",
+                       "message":  "Maximum source debugging attempts reached."
+                   }
+               ],
+    "execution_stdout":  ".....FFFFF\n=================================== FAILURES ===================================\n___________ test_expense_tracker_add_expense[100.50-Groceries-True] ____________\n\namount = \u0027100.50\u0027, description = \u0027Groceries\u0027, expected = True\nexpense_tracker = \u003cexpense_tracker.ExpenseTracker object at 0x74a172f98380\u003e\nexpense_validator = \u003cclass \u0027expense_tracker.ExpenseValidator\u0027\u003e\n\n    @pytest.mark.parametrize(\u0027amount, description, expected\u0027, [\n        (\u0027100.50\u0027, \u0027Groceries\u0027, True),\n        (\u0027invalid\u0027, \u0027Invalid amount\u0027, False),\n        (\u00270\u0027, \u0027Zero amount\u0027, False),\n        (\u0027-50\u0027, \u0027Negative amount\u0027, False),\n        (\u0027\u0027, \u0027Empty amount\u0027, False),\n    ])\n    def test_expense_tracker_add_expense(amount, description, expected, expense_tracker, expense_validator):\n        if expense_validator.validate_amount(amount):\n            result = expense_tracker.add_expense(amount, description)\n\u003e           assert result == expected\nE           assert None == True\n\ntests/test_expense_tracker.py:42: AssertionError\n----------------------------- Captured stdout call -----------------------------\nExpense added: 100.50 - Groceries\n________ test_expense_tracker_add_expense[invalid-Invalid amount-False] ________\n\namount = \u0027invalid\u0027, description = \u0027Invalid amount\u0027, expected = False\nexpense_tracker = \u003cexpense_tracker.ExpenseTracker object at 0x74a172f98bf0\u003e\nexpense_validator = \u003cclass \u0027expense_tracker.ExpenseValidator\u0027\u003e\n\n    @pytest.mark.parametrize(\u0027amount, description, expected\u0027, [\n        (\u0027100.50\u0027, \u0027Groceries\u0027, True),\n        (\u0027invalid\u0027, \u0027Invalid amount\u0027, False),\n        (\u00270\u0027, \u0027Zero amount\u0027, False),\n        (\u0027-50\u0027, \u0027Negative amount\u0027, False),\n        (\u0027\u0027, \u0027Empty amount\u0027, False),\n    ])\n    def test_expense_tracker_add_expense(amount, description, expected, expense_tracker, expense_validator):\n        if expense_validator.validate_amount(amount):\n            result = expense_tracker.add_expense(amount, description)\n            assert result == expected\n        else:\n            result = expense_tracker.add_expense(amount, description)\n\u003e           assert result == expected\nE           assert None == False\n\ntests/test_expense_tracker.py:45: AssertionError\n----------------------------- Captured stdout call -----------------------------\nInvalid amount. Expense not added.\n____________ test_expense_tracker_add_expense[0-Zero amount-False] _____________\n\namount = \u00270\u0027, description = \u0027Zero amount\u0027, expected = False\nexpense_tracker = \u003cexpense_tracker.ExpenseTracker object at 0x74a172f99a30\u003e\nexpense_validator = \u003cclass \u0027expense_tracker.ExpenseValidator\u0027\u003e\n\n    @pytest.mark.parametrize(\u0027amount, description, expected\u0027, [\n        (\u0027100.50\u0027, \u0027Groceries\u0027, True),\n        (\u0027invalid\u0027, \u0027Invalid amount\u0027, False),\n        (\u00270\u0027, \u0027Zero amount\u0027, False),\n        (\u0027-50\u0027, \u0027Negative amount\u0027, False),\n        (\u0027\u0027, \u0027Empty amount\u0027, False),\n    ])\n    def test_expense_tracker_add_expense(amount, description, expected, expense_tracker, expense_validator):\n        if expense_validator.validate_amount(amount):\n            result = expense_tracker.add_expense(amount, description)\n            assert result == expected\n        else:\n            result = expense_tracker.add_expense(amount, description)\n\u003e           assert result == expected\nE           assert None == False\n\ntests/test_expense_tracker.py:45: AssertionError\n----------------------------- Captured stdout call -----------------------------\nInvalid amount. Expense not added.\n_________ test_expense_tracker_add_expense[-50-Negative amount-False] __________\n\namount = \u0027-50\u0027, description = \u0027Negative amount\u0027, expected = False\nexpense_tracker = \u003cexpense_tracker.ExpenseTracker object at 0x74a172f9a690\u003e\nexpense_validator = \u003cclass \u0027expense_tracker.ExpenseValidator\u0027\u003e\n\n    @pytest.mark.parametrize(\u0027amount, description, expected\u0027, [\n        (\u0027100.50\u0027, \u0027Groceries\u0027, True),\n        (\u0027invalid\u0027, \u0027Invalid amount\u0027, False),\n        (\u00270\u0027, \u0027Zero amount\u0027, False),\n        (\u0027-50\u0027, \u0027Negative amount\u0027, False),\n        (\u0027\u0027, \u0027Empty amount\u0027, False),\n    ])\n    def test_expense_tracker_add_expense(amount, description, expected, expense_tracker, expense_validator):\n        if expense_validator.validate_amount(amount):\n            result = expense_tracker.add_expense(amount, description)\n            assert result == expected\n        else:\n            result = expense_tracker.add_expense(amount, description)\n\u003e           assert result == expected\nE           assert None == False\n\ntests/test_expense_tracker.py:45: AssertionError\n----------------------------- Captured stdout call -----------------------------\nInvalid amount. Expense not added.\n____________ test_expense_tracker_add_expense[-Empty amount-False] _____________\n\namount = \u0027\u0027, description = \u0027Empty amount\u0027, expected = False\nexpense_tracker = \u003cexpense_tracker.ExpenseTracker object at 0x74a17317aab0\u003e\nexpense_validator = \u003cclass \u0027expense_tracker.ExpenseValidator\u0027\u003e\n\n    @pytest.mark.parametrize(\u0027amount, description, expected\u0027, [\n        (\u0027100.50\u0027, \u0027Groceries\u0027, True),\n        (\u0027invalid\u0027, \u0027Invalid amount\u0027, False),\n        (\u00270\u0027, \u0027Zero amount\u0027, False),\n        (\u0027-50\u0027, \u0027Negative amount\u0027, False),\n        (\u0027\u0027, \u0027Empty amount\u0027, False),\n    ])\n    def test_expense_tracker_add_expense(amount, description, expected, expense_tracker, expense_validator):\n        if expense_validator.validate_amount(amount):\n            result = expense_tracker.add_expense(amount, description)\n            assert result == expected\n        else:\n            result = expense_tracker.add_expense(amount, description)\n\u003e           assert result == expected\nE           assert None == False\n\ntests/test_expense_tracker.py:45: AssertionError\n----------------------------- Captured stdout call -----------------------------\nInvalid amount. Expense not added.\n=========================== short test summary info ============================\nFAILED tests/test_expense_tracker.py::test_expense_tracker_add_expense[100.50-Groceries-True]\nFAILED tests/test_expense_tracker.py::test_expense_tracker_add_expense[invalid-Invalid amount-False]\nFAILED tests/test_expense_tracker.py::test_expense_tracker_add_expense[0-Zero amount-False]\nFAILED tests/test_expense_tracker.py::test_expense_tracker_add_expense[-50-Negative amount-False]\nFAILED tests/test_expense_tracker.py::test_expense_tracker_add_expense[-Empty amount-False]\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 5 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n5 failed, 5 passed in 0.56s\n",
+    "execution_stderr":  "",
+    "download_available":  false,
+    "download_url":  null,
+    "error":  "Tests still failed after test repair and source debugging."
+}

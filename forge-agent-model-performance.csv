@@ -1,0 +1,7 @@
+model_id,display_name,selected_projects,successful_projects,failed_projects,selected_success_rate,average_debugger_attempts,average_test_repair_attempts,candidate_runs,valid_candidates,invalid_candidates,candidate_validity_rate,average_candidate_duration_seconds,average_validation_score
+qwen2.5-coder:1.5b,Qwen 2.5 Coder 1.5B,6,5,1,83.33,0.0,0.5,4,4,0,100.0,12.39,112.0
+qwen2.5-coder:3b,Qwen 2.5 Coder 3B,2,1,1,50.0,0.0,0.0,3,2,1,66.67,45.17,82.0
+deepseek-coder:1.3b,DeepSeek Coder 1.3B,1,1,0,100.0,0.0,0.0,3,3,0,100.0,28.72,108.67
+granite-code:3b-instruct,Granite Code 3B Instruct,0,0,0,0.0,0.0,0.0,2,0,2,0.0,66.24,37.0
+llama3.2:3b,Llama 3.2 3B,0,0,0,0.0,0.0,0.0,1,1,0,100.0,47.86,112.0
+starcoder2:3b,StarCoder2 3B,0,0,0,0.0,0.0,0.0,1,0,1,0.0,84.58,0.0

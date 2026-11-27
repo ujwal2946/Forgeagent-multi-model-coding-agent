@@ -1,0 +1,9 @@
+experiment_id,prompt,status,comparison_completed,baseline_model_requested,baseline_selected_model,baseline_success,baseline_duration_seconds,baseline_debugger_attempts,baseline_test_repair_attempts,proposed_mode_requested,proposed_execution_mode,proposed_selected_model,proposed_success,proposed_model_count,proposed_duration_seconds,proposed_debugger_attempts,proposed_test_repair_attempts,winner,seconds_saved_by_proposed,proposed_duration_change_percent,repairs_saved_by_proposed,conclusion,created_at,updated_at,error
+738fd36fa2c4417792fd1b70175b9731,"Create a Python command-line expense tracker.
+
+Users must be able to add, list and delete expenses.
+Store expenses in JSON. Validate invalid and negative amounts.
+Organize the application into suitable modules and include automated tests.",completed,True,qwen2.5-coder:3b,qwen2.5-coder:3b,False,590.75,0,0,full,full,deepseek-coder:1.3b,True,4,3362.65,0,0,proposed,-2771.9,469.22,0,The proposed multi-model system completed the task successfully while the single-model baseline did not.,2026-10-08T08:57:03.822553+00:00,2026-10-08T10:02:57.626537+00:00,
+926ce52bef394ce39ee0a117c93d423f,"Create a Python function named is_even that accepts an integer
+and returns True when it is even and False when it is odd.
+Include automated tests.",completed,True,qwen2.5-coder:3b,qwen2.5-coder:3b,True,95.53,0,0,auto,instant,qwen2.5-coder:1.5b,True,1,45.07,0,0,proposed,50.46,-52.82,0,Both runs succeeded with the same repair count. The proposed run completed faster.,2026-10-08T08:51:41.230785+00:00,2026-10-08T08:54:02.360686+00:00,

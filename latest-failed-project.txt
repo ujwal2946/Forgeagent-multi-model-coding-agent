@@ -1,0 +1,111 @@
+{
+    "job_id":  "63adaeb2ae664c8182a70a6542df38f2",
+    "prompt":  "Create a Python command-line expense tracker. Users must be able to add, list and delete expenses. Store expenses in JSON, validate invalid amounts and include automated tests.",
+    "status":  "failed",
+    "current_stage":  "interrupted",
+    "current_message":  "The backend restarted before this job completed.",
+    "created_at":  "2026-10-27T07:53:05.704337+00:00",
+    "updated_at":  "2026-10-27T07:56:46.792567+00:00",
+    "success":  false,
+    "requested_execution_mode":  "custom",
+    "requested_models":  [
+                             "qwen2.5-coder:3b"
+                         ],
+    "execution_mode":  "custom",
+    "selected_model":  null,
+    "selected_model_name":  null,
+    "routing_reason":  null,
+    "selection_reason":  null,
+    "participating_models":  [
+                                 "qwen2.5-coder:3b"
+                             ],
+    "model_candidates":  [
+                             {
+                                 "model_id":  "qwen2.5-coder:3b",
+                                 "display_name":  "Qwen 2.5 Coder 3B",
+                                 "provider":  "Alibaba",
+                                 "role":  "Lead coding candidate",
+                                 "success":  true,
+                                 "duration_seconds":  136.37,
+                                 "validation_score":  108,
+                                 "validation_issues":  [
+                                                           "Simple task contains too many functions."
+                                                       ],
+                                 "files":  [
+
+                                           ],
+                                 "error":  null,
+                                 "failure_type":  null,
+                                 "recovery_model_id":  "phi4-mini",
+                                 "recovery_attempts":  1
+                             }
+                         ],
+    "project_directory":  null,
+    "debugger_attempts":  0,
+    "test_repair_attempts":  0,
+    "implementation_steps":  [
+
+                             ],
+    "files":  [
+
+              ],
+    "events":  [
+                   {
+                       "stage":  "requirement_analysis",
+                       "message":  "Analyzing the user requirement..."
+                   },
+                   {
+                       "stage":  "model_routing",
+                       "message":  "Calculating complexity and selecting execution mode..."
+                   },
+                   {
+                       "stage":  "model_validation",
+                       "message":  "Checking that selected models are installed..."
+                   },
+                   {
+                       "stage":  "model_validation_passed",
+                       "message":  "All selected models are available in Ollama."
+                   },
+                   {
+                       "stage":  "execution_mode_selected",
+                       "message":  "Execution mode: custom. User selection. Routing score: 9."
+                   },
+                   {
+                       "stage":  "model_roster",
+                       "message":  "Participating model: qwen2.5-coder:3b"
+                   },
+                   {
+                       "stage":  "lead_model_selected",
+                       "message":  "Lead planner: qwen2.5-coder:3b. Custom mode was selected by the user. Participating model team: Qwen 2.5 Coder 3B. At most two selected models run at once; others wait in a later batch."
+                   },
+                   {
+                       "stage":  "planning",
+                       "message":  "Creating the implementation plan..."
+                   },
+                   {
+                       "stage":  "parallel_generation",
+                       "message":  "Starting the selected coding model..."
+                   },
+                   {
+                       "stage":  "candidate_failed",
+                       "message":  "Qwen 2.5 Coder 3B failed: Candidate failed deterministic validation."
+                   },
+                   {
+                       "stage":  "candidate_recovered",
+                       "message":  "Qwen 2.5 Coder 3B completed in 136.37s with score 108."
+                   },
+                   {
+                       "stage":  "candidate_selected",
+                       "message":  "Selected Qwen 2.5 Coder 3B (qwen2.5-coder:3b). Selected the smallest valid implementation with the strongest deterministic score."
+                   },
+                   {
+                       "stage":  "code_saved",
+                       "message":  "Saved the selected candidate with 1 application file(s)."
+                   }
+               ],
+    "execution_stdout":  "",
+    "execution_stderr":  "",
+    "download_available":  false,
+    "download_url":  null,
+    "error":  "Project generation was interrupted by a backend restart."
+}
